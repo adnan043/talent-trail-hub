@@ -184,6 +184,23 @@ describe.skipIf(!DATABASE_URL)('manage (integration, real Postgres)', () => {
     expect(await db.listingTier.count()).toBe(3);
   });
 
+  it('listing tiers (DATA-01): saves at the same moment never pass 3 active, and an over-limit board can be repaired', async () => {
+    const tier = (name: string, isActive = true) => ({name, priceKey: 'listing-b', durationDays: 30, includesFeatured: false, isActive});
+    expect((await admin.post('/site-api/manage/tiers', tier('One'))).status).toBe(201);
+    // 8 creates at once with 1 active: only 2 more may be active.
+    const answers = await Promise.all(Array.from({length: 8}, (_, i) => admin.post('/site-api/manage/tiers', tier(`Race ${i}`))));
+    expect(answers.filter(a => a.status === 201)).toHaveLength(2);
+    expect(answers.every(a => a.status === 201 || a.status === 422)).toBe(true);
+    expect(await db.listingTier.count({where: {isActive: true}})).toBe(3);
+
+    // A board that already has 5 active (older data): deactivating one is allowed, adding one is not.
+    await db.listingTier.createMany({data: ['X', 'Y'].map((name, i) => ({name, priceKey: 'listing-b', priceCents: 19900, currency: 'USD', durationDays: 30, isActive: true, sortOrder: 10 + i}))});
+    const x = await db.listingTier.findFirstOrThrow({where: {name: 'X'}, select: {id: true}});
+    expect((await admin.request('PUT', `/site-api/manage/tiers/${x.id}`, tier('X', false))).status).toBe(200);
+    expect(await db.listingTier.count({where: {isActive: true}})).toBe(4);
+    expect((await admin.post('/site-api/manage/tiers', tier('Six'))).status).toBe(422);
+  });
+
   it('single-company mode needs an owner company', async () => {
     const missing = await admin.request('PUT', '/site-api/manage/settings/board', {mode: 'single_company'});
     expect(missing.status).toBe(422);

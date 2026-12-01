@@ -69,8 +69,13 @@ export const LIMITS = {
   logoMb: 1,
   /** Applicant photo: PNG / JPG / WebP up to this size (checked by first bytes, never SVG). */
   photoMb: 2,
-  /** On-site applications per IP per hour. */
-  appliesPerIpHour: 5,
+  /**
+   * On-site applications per ACCOUNT per hour (API-01): applying already needs a confirmed account
+   * with a photo and a CV, so the account is what is limited. Per IP only a loose ceiling, so
+   * candidates behind one office, campus or mobile address never block each other.
+   */
+  appliesPerUserHour: 15,
+  appliesPerIpHour: 50,
   /** Featured jobs pinned on page 1 of /jobs/ and on the home page, rotated per UTC hour. */
   featuredPinCap: 5,
   pageSize: 20,

@@ -14,6 +14,7 @@ import {ipHashOf} from '../board/ip';
 import {publicJobWhere} from '../board/public';
 import {after} from '../board/after';
 import {cachedBoardSettings} from '../board/brand';
+import {userAttemptAllowed} from '../board/employer-logo';
 import {isSingleCompany} from '../board/settings';
 import {applicantRoutes} from './applications-manage';
 
@@ -38,17 +39,23 @@ type Env = {Variables: {viewer: Viewer; db: PrismaClient}};
 
 /**
  * Records this attempt FIRST, then counts the hour's attempts (itself included): true over `limit`.
- * Insert-then-count, so a parallel burst cannot all read "under the limit" before any writes.
+ * Insert-then-count, so a parallel burst cannot all read "under the limit" before any writes. A
+ * refused attempt is taken back out (API-02): only what was let through uses up the hour, so a
+ * client that keeps retrying is let in again as soon as the hour allows.
  */
 export async function overLimit(db: Db, kind: Kind, ipHash: string, limit: number): Promise<boolean> {
-  await db.boardAttempt.create({data: {kind, ipHash}, select: {id: true}});
+  const {id} = await db.boardAttempt.create({data: {kind, ipHash}, select: {id: true}});
   const recent = await db.boardAttempt.findMany({
     where: {kind, ipHash, createdAt: {gt: new Date(Date.now() - HOUR_MS)}},
     select: {id: true},
     take: limit + 1,
   });
-  return recent.length > limit;
+  if (recent.length <= limit) return false;
+  await db.boardAttempt.deleteMany({where: {id}});
+  return true;
 }
+
+const ALREADY_APPLIED = problem('already_applied', 'You have already applied for this job.');
 
 const noIp = (c: Context) => c.json(problem('auth_not_configured', 'Applying is not set up on this site yet.'), 503);
 
@@ -84,8 +91,9 @@ export const applicationRoutes = new Hono<Env>()
     if (!ipHash) return noIp(c);
 
     const slug = slugOf(c);
-    // One parallel trip: the profile, and the job (by its unique slug, once the cached settings are in).
-    const [{settings, job}, profile] = await Promise.all([
+    // One parallel trip: the profile, the job (by its unique slug, once the cached settings are in),
+    // and whether this account already applied to it (answered before any limit is used up).
+    const [{settings, job}, profile, applied] = await Promise.all([
       cachedBoardSettings(db).then(async settings => ({
         settings,
         job: slug
@@ -96,6 +104,7 @@ export const applicationRoutes = new Hono<Env>()
           : null,
       })),
       db.applicantProfile.findUnique({where: {userId: viewer.id!}, select: applyProfileSelect}),
+      slug ? db.application.findFirst({where: {applicantUserId: viewer.id!, job: {slug}}, select: {id: true}}) : null,
     ]);
     if (!profile) return c.json(problem('not_applicant', 'Set up your job seeker profile to apply.'), 409);
     const missing = missingToApply({hasPhoto: profile.photoFileId !== null, resumeFileName: profile.resumeFileId});
@@ -108,8 +117,14 @@ export const applicationRoutes = new Hono<Env>()
     if (await ownerInactive(db, job.company.ownerUserId, isSingleCompany(settings))) {
       return c.json(problem('not_found', 'This job is no longer taking applications.'), 404);
     }
-    // Counted only now: a refusal above (profile not finished, job closed, own job) sends nothing,
-    // so it never uses up the hour's applications of a job seeker who then fixes it and applies.
+    // The address is the session's own, so saying so tells nobody anything new.
+    if (applied) return c.json(ALREADY_APPLIED, 409);
+    // Counted only now: a refusal above (profile not finished, job closed, own job, already applied)
+    // sends nothing, so it never uses up the hour's applications. The account first, then a loose
+    // ceiling per address (API-01).
+    if (!(await userAttemptAllowed(db, 'apply-user', viewer.id!, LIMITS.appliesPerUserHour))) {
+      return c.json(problem('rate_limited', 'You have sent a lot of applications in the last hour. Try again later.'), 429);
+    }
     if (await overLimit(db, 'apply', ipHash, LIMITS.appliesPerIpHour)) {
       return c.json(problem('rate_limited', 'Too many applications from here in the last hour. Try again later.'), 429);
     }
@@ -140,8 +155,7 @@ export const applicationRoutes = new Hono<Env>()
       )
       SELECT EXISTS (SELECT 1 FROM cv) AS "has_cv", EXISTS (SELECT 1 FROM ins) AS "inserted"`;
     if (!result?.has_cv) return c.json(problem('profile_incomplete', 'Add your CV to your profile first.'), 422);
-    // The address is the session's own, so saying so tells nobody anything new.
-    if (!result.inserted) return c.json(problem('already_applied', 'You have already applied for this job.'), 409);
+    if (!result.inserted) return c.json(ALREADY_APPLIED, 409);
 
     // The confirmation and the employer's alert go AFTER the answer (a failed send is logged, never fails this).
     const candidate = {name, email};

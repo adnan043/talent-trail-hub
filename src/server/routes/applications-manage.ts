@@ -214,6 +214,8 @@ export const applicantRoutes = new Hono<Env>()
           // The account's CURRENT address: it may have changed since they applied.
           found.applicantUserId ? db.user.findUnique({where: {id: found.applicantUserId}, select: {email: true}}) : null,
         ]);
+        // Sent from an account that has since been deleted: that person is never emailed again (PRIV-04).
+        if (found.applicantUserId && !account) return;
         const to = account?.email ?? found.email;
         if (!job || !to) return;
         await sendBoardEmail(db, requestUrl, {

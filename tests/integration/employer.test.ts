@@ -180,6 +180,20 @@ describe.skipIf(!DATABASE_URL)('employer area (integration, real Postgres)', () 
     expect((await post(b)).status).not.toBe(429);
   });
 
+  it('API-02: refused posts and renewals of a job that is not theirs never use up the hour', async () => {
+    await db.boardSettings.upsert({where: {id: 1}, create: {id: 1, freePostingEnabled: true}, update: {freePostingEnabled: true}});
+    forgetBoardSettings();
+    for (let i = 0; i < POSTS_PER_HOUR + 1; i++) {
+      expect((await post(a, {job: jobValues({title: ''})})).status).toBe(422);
+    }
+    expect((await a.post('/site-api/employer/jobs/abc/renew', {tierId})).status).toBe(404);
+    expect((await a.post('/site-api/employer/jobs/999999/renew', {tierId})).status).toBe(404);
+    expect(await db.boardAttempt.count({where: {kind: 'post'}})).toBe(0);
+    const ok = await post(a);
+    expect(ok.status, JSON.stringify(ok.json)).toBe(201);
+    expect(await db.boardAttempt.count({where: {kind: 'post'}})).toBe(1);
+  });
+
   it("an employer cannot see or change another company's jobs or orders (404)", async () => {
     await db.boardSettings.upsert({where: {id: 1}, create: {id: 1, freePostingEnabled: true}, update: {freePostingEnabled: true}});
     forgetBoardSettings();

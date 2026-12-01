@@ -253,6 +253,7 @@ const orderSelect = {
   amountCents: true,
   currency: true,
   receiptUrl: true,
+  refundNeededAt: true,
   job: {select: {title: true}},
 } as const;
 
@@ -269,6 +270,7 @@ type OrderRow = {
   amountCents: number;
   currency: string;
   receiptUrl: string | null;
+  refundNeededAt: Date | null;
   job: {title: string} | null;
 };
 
@@ -287,6 +289,8 @@ export const toOrderRow = (o: OrderRow): EmployerOrderRow => ({
   amountCents: o.amountCents,
   currency: o.currency,
   receiptUrl: o.receiptUrl,
+  // Paid, but it never did what was bought: the board owes it back (OPS-03).
+  refundPending: o.status === 'paid' && o.refundNeededAt !== null,
 });
 
 /** Billing (F18): the company's paid and refunded orders, newest first. */

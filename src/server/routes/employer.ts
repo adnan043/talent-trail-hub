@@ -206,9 +206,6 @@ export const employerRoutes = new Hono<Env>()
   .post('/post', postBody, async c => {
     const db = c.var.db;
     const viewer = c.var.viewer;
-    if (!(await userAttemptAllowed(db, 'post', viewer.id!, POSTS_PER_HOUR))) {
-      return c.json(problem('rate_limited', 'Too many jobs posted or renewed in the last hour. Try again later.'), 429);
-    }
     const input = c.req.valid('json');
     // From the database, never the Site Cache: it decides free vs paid (and the currency charged).
     const existing = c.var.employerCompany;
@@ -224,6 +221,10 @@ export const employerRoutes = new Hono<Env>()
     if ('unavailable' in chosen) return c.json(problem(chosen.status === 409 ? 'tier_not_priced' : 'posting_unavailable', chosen.unavailable), chosen.status);
     if (existing?.isBlocked) return c.json(BLOCKED, 403);
     if ('fields' in checked || !('tier' in chosen)) return c.json(invalid(fields), 422);
+    // Counted only once the post is valid (API-02): a form sent back for fixes uses up nothing.
+    if (!(await userAttemptAllowed(db, 'post', viewer.id!, POSTS_PER_HOUR))) {
+      return c.json(problem('rate_limited', 'Too many jobs posted or renewed in the last hour. Try again later.'), 429);
+    }
 
     let company = existing ? {id: existing.id, name: existing.name} : null;
     if (!company && newCompany && 'value' in newCompany) {

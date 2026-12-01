@@ -133,6 +133,8 @@ export interface EmployerOrderRow {
   currency: string;
   /** The payment provider's receipt when one is stored; otherwise the printable receipt screen. */
   receiptUrl: string | null;
+  /** Paid, but it never moved its job (a duplicate or late payment…): the board owes a refund. */
+  refundPending: boolean;
 }
 export type EmployerOrdersPage = {items: EmployerOrderRow[]; nextBefore: number | null};
 

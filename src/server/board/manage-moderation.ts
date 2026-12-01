@@ -31,6 +31,7 @@ const itemSelect = {
   updatedAt: true,
   publishedAt: true,
   expiresAt: true,
+  reviewSince: true,
   company: {select: {id: true, name: true, isTrusted: true, isBlocked: true, ownerUserId: true}},
   orders: {
     where: {status: 'paid', amountCents: {gt: 0}},
@@ -42,11 +43,26 @@ const itemSelect = {
 
 type ItemRow = Prisma.JobGetPayload<{select: typeof itemSelect}>;
 
-const keepsDates = (job: {publishedAt: Date | null; expiresAt: Date | null}, now: Date) =>
-  job.publishedAt !== null && job.expiresAt !== null && job.expiresAt > now;
+type Dates = {publishedAt: Date | null; expiresAt: Date | null; reviewSince: Date | null};
 
-/** Was live once, and its period ended while it waited: approving it keeps it expired. */
-const ranOutAt = (job: {publishedAt: Date | null; expiresAt: Date | null}, now: Date) => !keepsDates(job, now) && job.publishedAt !== null;
+/**
+ * The listing's end if it were approved NOW (BIZ-01). A job that went into review with its dates
+ * set (an edit of a live job, a renewal, the admin's extend) had its clock stopped at `reviewSince`:
+ * the days it had left then are given back from now, so a slow review never eats paid days.
+ */
+const endIfApproved = (job: Dates, now: Date): Date | null => {
+  if (!job.expiresAt) return null;
+  if (!job.reviewSince || job.expiresAt <= job.reviewSince) return job.expiresAt;
+  return new Date(now.getTime() + (job.expiresAt.getTime() - job.reviewSince.getTime()));
+};
+
+const keepsDates = (job: Dates, now: Date) => {
+  const end = endIfApproved(job, now);
+  return job.publishedAt !== null && end !== null && end > now;
+};
+
+/** Was live once, and its period ended before it went into review: approving it keeps it expired. */
+const ranOutAt = (job: Dates, now: Date) => !keepsDates(job, now) && job.publishedAt !== null;
 
 function toItem(row: ItemRow, now: Date): ModerationItem {
   const order = row.orders[0];
@@ -57,7 +73,7 @@ function toItem(row: ItemRow, now: Date): ModerationItem {
     source: row.source as JobSource,
     flagged: row.flagged,
     submittedAt: row.updatedAt.toISOString(),
-    liveUntil: keepsDates(row, now) ? row.expiresAt!.toISOString() : null,
+    liveUntil: keepsDates(row, now) ? endIfApproved(row, now)!.toISOString() : null,
     periodEnded: ranOutAt(row, now),
     payment: order ? {amountCents: order.amountCents, currency: order.currency} : null,
   };
@@ -203,7 +219,7 @@ export const manageModerationRoutes = new Hono()
     if (!id) return notFound(c);
     const db = c.var.db;
     const now = new Date();
-    const job = await db.job.findUnique({where: {id}, select: {...itemSelect, status: true, slug: true}});
+    const job = await db.job.findUnique({where: {id}, select: {...itemSelect, status: true, slug: true, featuredUntil: true}});
     if (!job) return notFound(c);
     if (job.status !== 'pending_review') return c.json(problem('not_in_review', 'This job is no longer waiting for review.'), 409);
     const {trust, seen} = c.req.valid('json');
@@ -223,13 +239,23 @@ export const manageModerationRoutes = new Hono()
       if (ranOut) {
         const {count} = await tx.job.updateMany({
           where: {id, status: 'pending_review'},
-          data: {status: 'expired', needsReview: false, rejectionReason: null},
+          data: {status: 'expired', needsReview: false, rejectionReason: null, reviewSince: null},
         });
         return count === 1;
       }
+      // The clock stopped for the review: the days left then run from now, featuring with them.
+      if (keep && job.reviewSince) {
+        const end = endIfApproved(job, now)!;
+        const paused = now.getTime() - job.reviewSince.getTime();
+        const featuredUntil =
+          job.featuredUntil && job.featuredUntil > job.reviewSince
+            ? new Date(Math.min(job.featuredUntil.getTime() + paused, end.getTime()))
+            : job.featuredUntil;
+        await tx.job.update({where: {id}, data: {expiresAt: end, featuredUntil}, select: {id: true}});
+      }
       const done = await publishJob(tx as unknown as PrismaClient, id, {from: ['pending_review'], keepDates: keep, now});
       // What the moderator saw is now approved: no changes wait for review.
-      if (done) await tx.job.update({where: {id}, data: {needsReview: false}, select: {id: true}});
+      if (done) await tx.job.update({where: {id}, data: {needsReview: false, reviewSince: null}, select: {id: true}});
       return done;
     });
     if (!published) return changed();
@@ -292,7 +318,7 @@ export const manageModerationRoutes = new Hono()
     const {count} = await db.job.updateMany({
       where: {id, status: 'pending_review', updatedAt: new Date(seen)},
       // Nothing waits for review any more: the rejection answered it.
-      data: {status: 'rejected', rejectionReason: reason, needsReview: false},
+      data: {status: 'rejected', rejectionReason: reason, needsReview: false, reviewSince: null},
     });
     if (count === 0) {
       if (job.status !== 'pending_review') return c.json(problem('not_in_review', 'This job is no longer waiting for review.'), 409);

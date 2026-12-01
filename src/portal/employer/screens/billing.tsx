@@ -4,7 +4,7 @@ import {Link} from '@tanstack/react-router';
 import {formatMoney} from '../../../lib/format';
 import type {EmployerOrderRow} from '../../../lib/types-employer';
 import {ago} from '../../shared';
-import {Card, type Column, DataTable, EmptyState, LoadMore, PageHeader, StatusBadge, type Tone} from '../../ui';
+import {Card, type Column, DataTable, EmptyState, LoadMore, Notice, PageHeader, StatusBadge, type Tone} from '../../ui';
 import {myOrdersQuery} from '../queries';
 
 const ORDER_TONES: Record<string, Tone> = {paid: 'success', refunded: 'neutral', pending: 'warning', failed: 'danger'};
@@ -30,7 +30,17 @@ export function EmployerBilling() {
       ),
     },
     {key: 'amount', header: 'Amount', width: 'shrink', align: 'end', cell: o => (o.amountCents ? formatMoney(o.amountCents, o.currency) : 'Free')},
-    {key: 'status', header: 'Status', width: 'shrink', cell: o => <StatusBadge tone={ORDER_TONES[o.status] ?? 'neutral'}>{ORDER_LABELS[o.status] ?? o.status}</StatusBadge>},
+    {
+      key: 'status',
+      header: 'Status',
+      width: 'shrink',
+      cell: o =>
+        o.refundPending ? (
+          <StatusBadge tone="warning">Paid, refund due</StatusBadge>
+        ) : (
+          <StatusBadge tone={ORDER_TONES[o.status] ?? 'neutral'}>{ORDER_LABELS[o.status] ?? o.status}</StatusBadge>
+        ),
+    },
     {
       key: 'receipt',
       header: 'Receipt',
@@ -50,6 +60,11 @@ export function EmployerBilling() {
   return (
     <div className="app-page screen-employer-billing">
       <PageHeader title="Billing" description="Your orders and receipts, newest first." />
+      {rows?.some(o => o.refundPending) && (
+        <Notice tone="info">
+          An order marked "Paid, refund due" was paid but could not be used (for example, a second payment for the same listing). The board will refund it; it shows as Refunded once that is done.
+        </Notice>
+      )}
       <Card flush>
         <DataTable
           caption="Orders"

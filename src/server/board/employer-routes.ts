@@ -105,7 +105,8 @@ export const employerJobRoutes = new Hono<Env>()
       if (!isEditable(current)) return null;
       const content = {...base, needsReview: !(target === 'published' && current === 'published')};
       const moved = current === 'published' && target === 'pending_review';
-      await t.job.update({where: {id: job.id}, data: moved ? {...content, status: 'pending_review'} : content, select: {id: true}});
+      // Off the board for review: its listing clock stops until the approval (BIZ-01).
+      await t.job.update({where: {id: job.id}, data: moved ? {...content, status: 'pending_review', reviewSince: new Date()} : content, select: {id: true}});
       await setJobTags(t, job.id, checked.columns.tags);
       return moved;
     });
@@ -154,9 +155,6 @@ export const employerJobRoutes = new Hono<Env>()
 
   .post('/jobs/:id/renew', renewBody, async c => {
     const db = c.var.db;
-    if (!(await userAttemptAllowed(db, 'post', c.var.viewer.id!, POSTS_PER_HOUR))) {
-      return c.json(problem('rate_limited', 'Too many jobs posted or renewed in the last hour. Try again later.'), 429);
-    }
     const company = c.var.employerCompany;
     const job = company ? await findOwnJob(db, company.id, Number(c.req.param('id'))) : null;
     if (!company || !job) return c.json(NOT_FOUND, 404);
@@ -175,6 +173,10 @@ export const employerJobRoutes = new Hono<Env>()
     const left = running && job.expiresAt ? Math.max(0, job.expiresAt.getTime() - Date.now()) / 86_400_000 : 0;
     if (left + chosen.tier.durationDays > RENEW_AHEAD_MAX_DAYS) {
       return c.json(problem('renewed_enough', `This job is already listed for ${Math.ceil(left)} more days. Renew it closer to its end date.`), 409);
+    }
+    // Counted only now (API-02): a job that is not theirs, or a renewal refused above, uses up nothing.
+    if (!(await userAttemptAllowed(db, 'post', c.var.viewer.id!, POSTS_PER_HOUR))) {
+      return c.json(problem('rate_limited', 'Too many jobs posted or renewed in the last hour. Try again later.'), 429);
     }
     const answer = await startListing(db, c.req.url, {
       companyId: company.id,
