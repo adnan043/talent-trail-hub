@@ -23,20 +23,48 @@ export function welcomeSearch(search: Record<string, unknown>): {as?: 'applicant
   return {...(as ? {as} : {}), ...(next ? {next} : {})};
 }
 
+/**
+ * Whether `?as=` may act on its own: only when this page was opened from this site (the sign-up
+ * page, a job's "Set up my profile"). A link from anywhere else (an email, another site) shows the
+ * choice instead, so it can never turn an account into a job seeker account without a click.
+ */
+const fromThisSite = (): boolean => {
+  // The sign-up page leaves this mark (its code step hides the referrer: it has a secret in its address).
+  try {
+    if (sessionStorage.getItem(WELCOME_MARK) === 'applicant') {
+      sessionStorage.removeItem(WELCOME_MARK);
+      return true;
+    }
+  } catch {
+    // No storage: the referrer below decides.
+  }
+  try {
+    return document.referrer !== '' && new URL(document.referrer).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+};
+
+/** Set by `/account/register/` for the welcome step it sends a new job seeker to. */
+export const WELCOME_MARK = 'welcome-as';
+
 export function Welcome() {
   const me = useMe();
-  const search = useSearch({strict: false}) as {as?: 'applicant' | 'company'; next?: string};
+  // Checked again here: the non-strict search can hand back the raw query, not `welcomeSearch`'s.
+  const search = welcomeSearch(useSearch({strict: false}) as Record<string, unknown>);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const kind = me.data?.account.kind;
   const next = search.next;
+  const asApplicant = search.as === 'applicant' && fromThisSite();
   // A single-company board has no employer sign-up: only the job seeker choice.
   const single = me.data?.board.singleCompany ?? false;
 
-  /** Leaves the dashboard for a public page (a job), or moves inside it. */
+  /** Leaves the dashboard for a public page (a job), or moves inside it: only ever a path on this site. */
   const go = (to: string) => {
-    if (to.startsWith('/dashboard')) void navigate({to: to.slice('/dashboard'.length) || '/'});
-    else window.location.assign(to);
+    const path = safeNext(to) ?? '/dashboard/profile';
+    if (path.startsWith('/dashboard')) void navigate({to: path.slice('/dashboard'.length) || '/'});
+    else window.location.assign(path);
   };
 
   const start = useMutation({
@@ -56,7 +84,7 @@ export function Welcome() {
     } else if (kind === 'employer') {
       auto.current = true;
       void navigate({to: '/'});
-    } else if (search.as === 'applicant') {
+    } else if (asApplicant) {
       auto.current = true;
       start.mutate();
     } else if (search.as === 'company' && !single) {
@@ -66,7 +94,7 @@ export function Welcome() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, search.as]);
 
-  if (!kind || (kind === 'none' && (search.as === 'applicant' || (search.as === 'company' && !single)) && !start.error)) return <div className="app-page"><LoadingBlock rows={3} /></div>;
+  if (!kind || (kind === 'none' && (asApplicant || (search.as === 'company' && !single)) && !start.error)) return <div className="app-page"><LoadingBlock rows={3} /></div>;
 
   return (
     <div className="app-page screen-welcome">

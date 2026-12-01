@@ -6,7 +6,9 @@ import {readJobValues} from '../../lib/job-input';
 import {isDbId} from '../../lib/board';
 import type {EmployerOptions} from '../../lib/types-employer';
 import type {Viewer} from '../../lib/types';
+import type {PrismaClient} from '../../generated/prisma/client';
 import {audit} from '../../platform/auth';
+import {IdempotencyConflict, idempotencyKeyOf, idempotent} from '../../platform/idempotency';
 import {after} from '../board/after';
 import {clearPublicListsAfterWrite} from '../board/public-cache';
 import {problem, requireAuth, requireVerified, withDb, withViewer} from '../../platform/guards';
@@ -268,15 +270,41 @@ export const employerRoutes = new Hono<Env>()
       // since the read above (another tab, a late event) keeps its live job.
       const {count} = await db.job.updateMany({where: {id: reuse.id, companyId: company.id, status: {in: ['draft', 'pending_payment']}}, data: {...data, status: 'pending_payment'}});
       if (!count) return c.json({...problem('already_paid', 'This job was paid for a moment ago. Open your jobs to see it.'), jobId: reuse.id}, 409);
-      // Its earlier checkouts are superseded by this one: their orders become `failed` (the
-      // allowed status for "will not be fulfilled"), so a late payment of one can never move the
-      // job; the payment hook flags such a payment for a refund.
-      await db.listingOrder.updateMany({where: {jobId: reuse.id, status: 'pending'}, data: {status: 'failed'}});
+      // Its open checkout: `startListing` answers the same one for the same listing option (the
+      // buyer may still be paying it), or supersedes it for another one, one request at a time.
+      await setJobTags(db, reuse.id, checked.columns.tags);
     }
-    const jobId = reuse
-      ? reuse.id
-      : (await createJob(db, {companyId: company.id, companyName: company.name, userId: viewer.id!, data, status: 'pending_payment'})).id;
-    await setJobTags(db, jobId, checked.columns.tags, {newJob: !reuse});
+    let jobId: number;
+    if (reuse) {
+      jobId = reuse.id;
+    } else {
+      const create = async (t: PrismaClient) => {
+        const job = await createJob(t, {companyId: company.id, companyName: company.name, userId: viewer.id!, data, status: 'pending_payment'});
+        await setJobTags(t, job.id, checked.columns.tags, {newJob: true});
+        return {jobId: job.id};
+      };
+      // The wizard's attempt key (one per post, the same on every retry): a double click, a second
+      // tab or a retry after a lost answer is the same job, never a second one (orders-and-stock.md).
+      const key = idempotencyKeyOf(c.req.raw);
+      if (!key) {
+        jobId = (await create(db)).jobId;
+      } else {
+        let made: {value: {jobId: number}; replayed: boolean};
+        try {
+          made = await idempotent(db, {scope: `employer-post:${viewer.id}`, key, request: {companyId: company.id}}, tx => create(tx as unknown as PrismaClient));
+        } catch (err) {
+          if (err instanceof IdempotencyConflict) return c.json(problem(err.code, 'Start again: reload the page and post the job once more.'), 409);
+          throw err;
+        }
+        jobId = made.value.jobId;
+        if (made.replayed) {
+          // The same attempt again: its job, with this request's values, while it is STILL unpaid.
+          const {count} = await db.job.updateMany({where: {id: jobId, companyId: company.id, status: {in: ['draft', 'pending_payment']}}, data: {...data, status: 'pending_payment'}});
+          if (!count) return c.json({...problem('already_paid', 'This job was paid for a moment ago. Open your jobs to see it.'), jobId}, 409);
+          await setJobTags(db, jobId, checked.columns.tags);
+        }
+      }
+    }
 
     const answer = await startListing(db, c.req.url, {
       companyId: company.id,

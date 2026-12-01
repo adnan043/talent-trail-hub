@@ -186,13 +186,10 @@ export const employerJobRoutes = new Hono<Env>()
       cancelPath: '/dashboard/employer/jobs',
       defer: work => after(c, `listing emails for job ${job.id}`, work),
     });
+    // One open renewal per job: `startListing` answers the open one again for the same listing
+    // option (two tabs, a retry, a second click while paying) and supersedes it only for another
+    // one, one request at a time, so two renewals at once never cancel each other.
     if ('problem' in answer) return c.json(problem(answer.problem.code, answer.problem.message), answer.problem.status);
-    // Once a new order exists, an earlier renewal checkout for this job is superseded (`failed`):
-    // only the newest one may extend it; a late payment of an old one is flagged for a refund by
-    // the payment hook. No new order (choose a way to pay, an error): the earlier one stays open.
-    if (answer.status !== 'choose') {
-      await db.listingOrder.updateMany({where: {jobId: job.id, kind: 'renew', status: 'pending', id: {not: answer.orderId}}, data: {status: 'failed'}});
-    }
     return c.json(answer);
   })
 

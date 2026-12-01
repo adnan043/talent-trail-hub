@@ -2,13 +2,14 @@ import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
 import {useNavigate, useSearch} from '@tanstack/react-router';
 import {useEffect, useRef, useState} from 'react';
 
+import {attemptKey, forgetAttempt} from '../../../lib/idempotency';
 import {JOB_FIELDS} from '../../../lib/job-input';
 import type {ListingAnswer, NewCompanyValues} from '../../../lib/types-employer';
 import {api, ApiError, read} from '../../api';
 import {JobForm} from '../../board/JobForm';
 import {useMe} from '../../shared';
 import {Button, Card, EmptyState, ErrorNote, LoadingBlock, Notice, PageHeader, useToast} from '../../ui';
-import {openListingCheckout} from '../checkout';
+import {openListingCheckout, PAYING_NOTICE} from '../checkout';
 import {clearDraft, loadDraft, type PostDraft, saveDraft} from '../draft';
 import {JobPreview} from '../JobPreview';
 import {employerOptionsQuery} from '../queries';
@@ -16,6 +17,8 @@ import {CompanyStep, GatewayChoice, TierStep, tierSummary} from './post-job-step
 
 const STEPS = ['The job', 'Company', 'Listing', 'Preview'] as const;
 const COMPANY_FIELDS = ['companyName', 'website', 'location', 'about'];
+/** The attempt a first post (no job saved yet) belongs to (src/lib/idempotency.ts). */
+const POST_ATTEMPT = ['employer-post'];
 
 /**
  * `/dashboard/post-a-job` (F10 → F12): job fields → company → listing tier → preview, then post.
@@ -72,13 +75,23 @@ export function PostJob() {
 
   const post = useMutation({
     // `tierId`: the one the wizard shows (a single-tier board's only tier), never a stale saved one.
-    mutationFn: (input: {gateway?: string; tierId: number | null}) =>
-      read<ListingAnswer>(
-        api.employer.post.$post({
-          json: {job: draft.job, company: draft.company, tierId: input.tierId, jobId: draft.jobId, gateway: input.gateway || undefined},
-        })
-      ),
+    // A first post carries its attempt key: a retry after a lost answer (or a second click) is the
+    // same job on the server, never a second one. Kept until a final answer (under 500).
+    mutationFn: async (input: {gateway?: string; tierId: number | null}) => {
+      try {
+        return await read<ListingAnswer>(
+          api.employer.post.$post(
+            {json: {job: draft.job, company: draft.company, tierId: input.tierId, jobId: draft.jobId, gateway: input.gateway || undefined}},
+            draft.jobId ? undefined : {headers: {'idempotency-key': attemptKey(POST_ATTEMPT)}}
+          )
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status < 500) forgetAttempt(POST_ATTEMPT);
+        throw err;
+      }
+    },
     onSuccess: async answer => {
+      forgetAttempt(POST_ATTEMPT);
       const next = {...draft, jobId: answer.jobId};
       setDraft(next);
       saveDraft(me.data?.viewer.id, next);
@@ -104,7 +117,11 @@ export function PostJob() {
       }
       setNotice(null);
       try {
-        await openListingCheckout(answer.checkout, () => setNotice('The payment was closed. Nothing was charged; your job is saved. Post it again when you are ready.'));
+        await openListingCheckout(
+          answer.checkout,
+          () => setNotice('The payment did not go through. Nothing was charged; your job is saved. Post it again when you are ready.'),
+          () => setNotice(PAYING_NOTICE)
+        );
       } catch (err) {
         setNotice(err instanceof Error ? err.message : 'The payment window could not be opened. Try again.');
       }

@@ -9,6 +9,7 @@ import {
   type CheckoutTransport,
   openCheckout,
   TRIAL_USED_CODE,
+  watchPaymentWindow,
 } from '../src/lib/checkout-session';
 
 /* A minimal browser: scripts "load" when appended, window.open returns a fake window. */
@@ -204,19 +205,53 @@ describe('checkout session', () => {
     expect(assigned).toEqual(['https://shop.example/thanks/?checkout=pcs_1']);
   });
 
-  it('a payment window closed without paying → back to ready, and Pay reopens the same checkout', async () => {
+  it('a payment window that looks closed keeps waiting on the status (COOP hides a window on the provider site); Cancel → ready, Pay reopens the same checkout', async () => {
+    vi.useFakeTimers();
+    const p = platform([{slug: 'paypal', name: 'PayPal'}], 'window');
+    const session = new CheckoutSession(p.transport, init);
+    await session.load();
+    await session.continue();
+    // `closed` reads true as soon as the window is on the provider's own site, buyer still paying.
+    opened[0]!.closed = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(session.getState()).toMatchObject({status: 'redirecting', closed: null});
+    expect(assigned).toHaveLength(0);
+    session.cancel();
+    expect(session.getState()).toMatchObject({status: 'ready', closed: 'closed', checkoutUrl: null});
+    await session.continue();
+    expect(p.calls).toHaveLength(1);
+    expect(opened).toHaveLength(2);
+  });
+
+  it('paid while the window looks closed (out of reach) → goes on as paid', async () => {
     vi.useFakeTimers();
     const p = platform([{slug: 'paypal', name: 'PayPal'}], 'window');
     const session = new CheckoutSession(p.transport, init);
     await session.load();
     await session.continue();
     opened[0]!.closed = true;
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(session.getState()).toMatchObject({status: 'ready', closed: 'closed', checkoutUrl: null});
-    expect(assigned).toHaveLength(0);
-    await session.continue();
-    expect(p.calls).toHaveLength(1);
-    expect(opened).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(5000);
+    p.pay();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(assigned).toHaveLength(1);
+  });
+
+  it('watchPaymentWindow: a closed-looking window calls onLost once, never onClosed while the checkout is open', async () => {
+    vi.useFakeTimers();
+    const win = {closed: true, close() {}} as unknown as Window;
+    const onClosed = vi.fn();
+    const onLost = vi.fn();
+    const onPaid = vi.fn();
+    let status = 'open';
+    const stop = watchPaymentWindow(win, {status: async () => status, onPaid, onClosed, onLost});
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(onLost).toHaveBeenCalledTimes(1);
+    expect(onClosed).not.toHaveBeenCalled();
+    status = 'paid';
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(onPaid).toHaveBeenCalledTimes(1);
+    expect(onClosed).not.toHaveBeenCalled();
+    stop();
   });
 
   it('a blocked payment window goes to the provider page in this tab', async () => {

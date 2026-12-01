@@ -4,7 +4,7 @@ import type {EmployerOrderRow, ListingAnswer, TierOption} from '../../lib/types-
 import type {Viewer} from '../../lib/types';
 import {SiteKeyMissing} from '../../platform/api';
 import {config} from '../../platform/config';
-import {createCheckout, listGateways} from '../../platform/payments';
+import {createCheckout, getCheckout, listGateways} from '../../platform/payments';
 import {orderNumber} from './employer-notify';
 import {settleListingOrder} from './employer-settle';
 import type {BoardSettings} from './settings';
@@ -16,6 +16,10 @@ import type {BoardSettings} from './settings';
  * free posting makes a $0 order that is settled at once. Settling (here, for both) is the one
  * place a paid order moves its job: live or into review (new), or one more period (renew).
  */
+
+/** The platform's answers for a checkout key already in use (docs/agent/orders-and-stock.md). */
+const IN_PROGRESS = 'E_SITE_PAYMENTS_IN_PROGRESS';
+const IDEMPOTENCY_CONFLICT = 'E_SITE_PAYMENTS_IDEMPOTENCY_CONFLICT';
 
 /** When free posting is on and the admin has no active tier: a plain 30-day listing. */
 const DEFAULT_FREE = {tierId: null, name: 'Free listing', priceKey: null, priceCents: 0, durationDays: 30, includesFeatured: false};
@@ -74,7 +78,75 @@ export async function chooseTier(db: PrismaClient, settings: BoardSettings, tier
   };
 }
 
-type Problem = {status: 404 | 422 | 502 | 503; code: string; message: string};
+type Problem = {status: 404 | 409 | 422 | 502 | 503; code: string; message: string};
+
+type OrderData = {
+  companyId: number;
+  userId: number | null;
+  jobId: number;
+  tierId: number | null;
+  kind: 'new' | 'renew';
+  status: string;
+  priceKey: string | null;
+  amountCents: number;
+  currency: string;
+  tierName: string;
+  durationDays: number;
+  includesFeatured: boolean;
+};
+
+/** An unpaid checkout is the same purchase this long: "Post it again" or a second tab opens it again, never a second one. */
+const PAID_REUSE_MS = 30 * 60_000;
+/** A free (or local) order settles at once: the same one again this soon is a double click, not a second period. */
+const FREE_REUSE_MS = 60_000;
+
+/**
+ * The order for this purchase, one job at a time (a lock on the job, held to COMMIT): the same
+ * purchase still open (same kind, tier and price, recent) is answered again instead of a second
+ * order; otherwise a new one, and every other open order of this kind for the job is superseded
+ * (`failed`: a late payment of one is flagged for a refund by the payment hook, never moves the job).
+ * Two requests at once (two tabs, a double click, a retry) therefore end with ONE open order.
+ */
+async function claimOrder(db: PrismaClient, data: OrderData, reuse: {statuses: string[]; withinMs: number} | null): Promise<{id: number; reused: boolean}> {
+  return db.$transaction(async tx => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`listing-job:${data.jobId}`}))`;
+    const open = {jobId: data.jobId, kind: data.kind, status: 'pending'};
+    if (reuse) {
+      const same = await tx.listingOrder.findFirst({
+        where: {
+          jobId: data.jobId,
+          kind: data.kind,
+          status: {in: reuse.statuses},
+          tierId: data.tierId,
+          priceKey: data.priceKey,
+          amountCents: data.amountCents,
+          currency: data.currency,
+          durationDays: data.durationDays,
+          includesFeatured: data.includesFeatured,
+          createdAt: {gte: new Date(Date.now() - reuse.withinMs)},
+        },
+        orderBy: {id: 'desc'},
+        select: {id: true},
+      });
+      if (same) {
+        await tx.listingOrder.updateMany({where: {...open, id: {not: same.id}}, data: {status: 'failed'}});
+        return {id: same.id, reused: true};
+      }
+    }
+    const order = await tx.listingOrder.create({data, select: {id: true}});
+    await tx.listingOrder.updateMany({where: {...open, id: {not: order.id}}, data: {status: 'failed'}});
+    return {id: order.id, reused: false};
+  });
+}
+
+/** A reused checkout that can no longer be paid. Unknown (the platform did not answer): still usable. */
+async function checkoutEnded(requestUrl: string, checkoutId: string): Promise<boolean> {
+  const found = await getCheckout(requestUrl, checkoutId);
+  return found.ok && (found.data.status === 'expired' || found.data.status === 'failed');
+}
+
+/** The platform's key for an order's checkout (16-64 characters): the same order is always the same checkout. */
+const checkoutKey = (orderId: number) => `listing-order-${String(orderId).padStart(10, '0')}`;
 
 /**
  * Creates the order for `jobId` and either settles it (free) or starts the checkout. Several ways
@@ -86,7 +158,7 @@ export async function startListing(
   input: {companyId: number; viewer: Viewer; jobId: number; kind: 'new' | 'renew'; tier: ChosenTier; gateway?: string; cancelPath: string; defer?: (work: () => Promise<unknown>) => void}
 ): Promise<ListingAnswer | {problem: Problem}> {
   const {tier, jobId} = input;
-  const orderData = {
+  const orderData: OrderData = {
     companyId: input.companyId,
     userId: input.viewer.id,
     jobId,
@@ -100,17 +172,12 @@ export async function startListing(
     durationDays: tier.durationDays,
     includesFeatured: tier.includesFeatured,
   };
-  if (tier.free) {
-    const order = await db.listingOrder.create({data: orderData, select: {id: true}});
-    const settled = await settleListingOrder(db, requestUrl, {id: order.id}, {}, {defer: input.defer});
-    const job = await db.job.findUnique({where: {id: jobId}, select: {status: true}});
-    return {status: 'done', jobId, orderId: settled?.orderId ?? order.id, jobStatus: (job?.status ?? 'pending_review') as never};
-  }
-  // `npm run dev` on a machine without a Site Key: no payment service to call, so settle the order
-  // at once to test the rest of the flow. `import.meta.env.DEV` is false in every build.
-  if (import.meta.env.DEV && !config.siteKey) {
-    const order = await db.listingOrder.create({data: orderData, select: {id: true}});
-    const settled = await settleListingOrder(db, requestUrl, {id: order.id}, {}, {defer: input.defer});
+  // Free posting, or `npm run dev` on a machine without a Site Key (no payment service to call):
+  // settled at once. `import.meta.env.DEV` is false in every build.
+  if (tier.free || (import.meta.env.DEV && !config.siteKey)) {
+    const order = await claimOrder(db, orderData, {statuses: ['pending', 'paid'], withinMs: FREE_REUSE_MS});
+    // A double click: the first request settles it, the second answers the same order.
+    const settled = order.reused ? null : await settleListingOrder(db, requestUrl, {id: order.id}, {}, {defer: input.defer});
     const job = await db.job.findUnique({where: {id: jobId}, select: {status: true}});
     return {status: 'done', jobId, orderId: settled?.orderId ?? order.id, jobStatus: (job?.status ?? 'pending_review') as never};
   }
@@ -123,20 +190,38 @@ export async function startListing(
       if (ways.data.length > 1) return {status: 'choose', jobId, gateways: ways.data};
       gateway = ways.data[0]?.slug;
     }
-    const order = await db.listingOrder.create({data: orderData, select: {id: true}});
-    const started = await createCheckout(requestUrl, {
-      price: priceKey,
-      successPath: '/dashboard/employer/jobs',
-      cancelPath: input.cancelPath,
-      metadata: {listingOrder: String(order.id)},
-      ...(gateway ? {gateway} : {}),
-      email: input.viewer.email ?? undefined,
-      name: input.viewer.name?.slice(0, 120) ?? undefined,
-      customerRef: String(input.viewer.id),
-    });
+    const open = (orderId: number) =>
+      createCheckout(requestUrl, {
+        price: priceKey,
+        successPath: '/dashboard/employer/jobs',
+        cancelPath: input.cancelPath,
+        metadata: {listingOrder: String(orderId)},
+        ...(gateway ? {gateway} : {}),
+        email: input.viewer.email ?? undefined,
+        name: input.viewer.name?.slice(0, 120) ?? undefined,
+        customerRef: String(input.viewer.id),
+        // The same order is always the same checkout: a second tab, a retry or "Post it again"
+        // while the buyer is still paying opens the checkout they are paying, never a second one.
+        idempotencyKey: checkoutKey(orderId),
+      });
+    let order = await claimOrder(db, orderData, {statuses: ['pending'], withinMs: PAID_REUSE_MS});
+    let started = await open(order.id);
+    // The open checkout was started for another way to pay, or it ran out (expired, failed): this
+    // one is a new purchase, never the dead checkout again.
+    if (order.reused && (started.ok ? !started.data.paid && (await checkoutEnded(requestUrl, started.data.id)) : started.code === IDEMPOTENCY_CONFLICT)) {
+      order = await claimOrder(db, orderData, null);
+      started = await open(order.id);
+    }
     if (!started.ok) {
-      await db.listingOrder.update({where: {id: order.id}, data: {status: 'failed'}, select: {id: true}});
+      // Only an order this request made: a reused one may be in the buyer's hands right now.
+      if (!order.reused) await db.listingOrder.update({where: {id: order.id}, data: {status: 'failed'}, select: {id: true}});
+      if (started.code === IN_PROGRESS) {
+        return {problem: {status: 409, code: 'checkout_in_progress', message: 'Your payment is still starting. Try again in a moment.'}};
+      }
       return {problem: platformProblem(started)};
+    }
+    if (started.data.paid) {
+      return {problem: {status: 409, code: 'already_paid', message: 'This was paid for a moment ago. Open your jobs to see it.'}};
     }
     await db.listingOrder.update({where: {id: order.id}, data: {checkoutId: started.data.id}, select: {id: true}});
     return {status: 'checkout', jobId, orderId: order.id, checkout: {id: started.data.id, mode: started.data.mode, embedded: started.data.embedded}};
