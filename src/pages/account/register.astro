@@ -248,6 +248,13 @@ const {site, viewer} = await staticContext(Astro.request);
     const afterSignUp = () => {
       const kind = [...kinds].find(input => input.checked)?.value === 'company' ? 'company' : 'applicant';
       const back = kind === 'applicant' && next !== '/dashboard' ? `&next=${encodeURIComponent(next)}` : '';
+      // Lets the welcome step set up the job seeker profile on its own (WELCOME_MARK in
+      // src/portal/applicants/WelcomeScreen.tsx): a link from anywhere else needs a click.
+      try {
+        if (kind === 'applicant') sessionStorage.setItem('welcome-as', 'applicant');
+      } catch {
+        // No storage: the welcome step asks with a button instead.
+      }
       return `/dashboard/welcome?as=${kind}${back}`;
     };
     const email = form.elements.namedItem('email') as HTMLInputElement;

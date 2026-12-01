@@ -19,6 +19,7 @@ import {Browser, configureEnv, DATABASE_URL, db, ownerSignedIn, resetDatabase, s
 const PRICE = 'listing-standard-30';
 const started: Record<string, unknown>[] = [];
 let checkoutSeq = 0;
+const checkoutsByKey = new Map<string, {id: string; gateway: unknown}>();
 /** Two ways to pay: a renewal without a chosen gateway answers `choose` (no order is created). */
 let twoGateways = false;
 const previousFetch = globalThis.fetch;
@@ -29,9 +30,21 @@ function fakePayments() {
     if (url.includes('/api/site/v1/payments/checkout/gateways')) {
       return Response.json({data: {gateways: [{slug: 'stripe', name: 'Card'}, ...(twoGateways ? [{slug: 'paypal', name: 'PayPal'}] : [])]}});
     }
+    const one = /\/api\/site\/v1\/payments\/checkout\/(pcs_\w+)$/.exec(url);
+    if (one && (init?.method ?? 'GET') === 'GET') {
+      return Response.json({data: {id: one[1], mode: 'test', status: 'open', price: 'listing-standard-30', quantity: 1, amountCents: 9900, currency: 'USD', subscription: null}});
+    }
     if (url.endsWith('/api/site/v1/payments/checkout') && init?.method === 'POST') {
-      started.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-      const id = `pcs_test${String(++checkoutSeq).padStart(8, '0')}`;
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      started.push(body);
+      // Like the platform: the same idempotency key is the same checkout; for another way to pay, refused.
+      const key = typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null;
+      const kept = key ? checkoutsByKey.get(key) : undefined;
+      if (kept && kept.gateway !== body.gateway) {
+        return Response.json({errors: [{code: 'E_SITE_PAYMENTS_IDEMPOTENCY_CONFLICT', message: 'Another purchase.'}]}, {status: 409});
+      }
+      const id = kept?.id ?? `pcs_test${String(++checkoutSeq).padStart(8, '0')}`;
+      if (key && !kept) checkoutsByKey.set(key, {id, gateway: body.gateway});
       return Response.json({
         data: {id, mode: 'test', embedded: {kind: 'window', gateway: 'stripe', checkoutUrl: 'https://pay.example/x', returnUrl: '/dashboard/employer/jobs'}},
       });
@@ -78,6 +91,7 @@ describe.skipIf(!DATABASE_URL)('employer area (integration, real Postgres)', () 
     await resetDatabase();
     forgetBoardSettings();
     started.length = 0;
+    checkoutsByKey.clear();
     twoGateways = false;
     const category = await db.category.upsert({where: {slug: 'engineering'}, create: {name: 'Engineering', slug: 'engineering'}, update: {isActive: true}, select: {id: true}});
     categoryId = category.id;
@@ -313,12 +327,20 @@ describe.skipIf(!DATABASE_URL)('employer area (integration, real Postgres)', () 
     expect(await db.auditEvent.count({where: {action: 'listing_order.refund_needed'}})).toBe(1);
   });
 
-  it('posting again supersedes the earlier checkout: paying it never moves the job', async () => {
+  it('posting again with the same option opens the same checkout (the buyer may still be paying it)', async () => {
+    const first = await post(a);
+    const jobId = first.json.jobId as number;
+    const again = await post(a, {jobId});
+    expect((again.json.checkout as {id: string}).id).toBe((first.json.checkout as {id: string}).id);
+    expect((await db.listingOrder.findMany({select: {status: true}})).map(o => o.status)).toEqual(['pending']);
+  });
+
+  it('posting again with another way to pay supersedes the earlier checkout: paying it never moves the job', async () => {
     await db.boardSettings.upsert({where: {id: 1}, create: {id: 1, moderationMode: 'auto'}, update: {moderationMode: 'auto'}});
     forgetBoardSettings();
     const first = await post(a);
     const jobId = first.json.jobId as number;
-    const second = await post(a, {jobId});
+    const second = await post(a, {jobId, gateway: 'paypal'});
     expect(second.json.jobId).toBe(jobId);
     const old = (first.json.checkout as {id: string}).id;
     expect((await db.listingOrder.findUniqueOrThrow({where: {checkoutId: old}, select: {status: true}})).status).toBe('failed');
@@ -361,7 +383,7 @@ describe.skipIf(!DATABASE_URL)('employer area (integration, real Postgres)', () 
     expect(listed.find(j => j.id === jobId)!.actions.renew).toBe(false);
   });
 
-  it('renewing a live job adds the days to what is left; only the newest renewal checkout counts', async () => {
+  it('renewing a live job adds the days to what is left; only the newest renewal checkout (another way to pay) counts', async () => {
     await db.boardSettings.upsert({where: {id: 1}, create: {id: 1, moderationMode: 'auto'}, update: {moderationMode: 'auto'}});
     forgetBoardSettings();
     const first = await post(a);
@@ -369,9 +391,10 @@ describe.skipIf(!DATABASE_URL)('employer area (integration, real Postgres)', () 
     const jobId = first.json.jobId as number;
     const before = (await db.job.findUniqueOrThrow({where: {id: jobId}, select: {expiresAt: true}})).expiresAt!;
     const r1 = await a.post(`/site-api/employer/jobs/${jobId}/renew`, {tierId});
-    const r2 = await a.post(`/site-api/employer/jobs/${jobId}/renew`, {tierId});
+    const r2 = await a.post(`/site-api/employer/jobs/${jobId}/renew`, {tierId, gateway: 'paypal'});
     const c1 = (r1.json.checkout as {id: string}).id;
     const c2 = (r2.json.checkout as {id: string}).id;
+    expect(c2).not.toBe(c1);
     expect((await db.listingOrder.findUniqueOrThrow({where: {checkoutId: c1}, select: {status: true}})).status).toBe('failed');
     await runHook(() => paymentHooks.onCheckoutPaid!(paidCheckout(c2), eventInfo));
     await runHook(() => paymentHooks.onCheckoutPaid!(paidCheckout(c1), eventInfo));
