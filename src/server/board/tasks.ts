@@ -1,11 +1,12 @@
 import type {PrismaClient} from '../../generated/prisma/client';
-import {RESUME_RETENTION_DAYS} from '../../lib/board';
+import {APPLICATION_RETENTION_DAYS, EMAIL_LOG_RETENTION_DAYS, RESUME_RETENTION_DAYS} from '../../lib/board';
 import {fileInUse, sweepOrphanProfiles} from './applicant-profile';
 import {SiteKeyMissing} from '../../platform/api';
 import {deleteFile} from '../files';
 import {sendBoardEmail} from './email';
 import {forgetPublicLists} from './public-cache';
 import {getBoardSettings, isSingleCompany} from './settings';
+import {eraseApplications} from './privacy-erase';
 
 /**
  * The board's scheduled work as plain functions: run by the background jobs (src/server/background.ts,
@@ -24,6 +25,19 @@ const DAY_MS = 86_400_000;
 const BATCH = 50;
 const MAX_BATCHES = 20;
 const BUDGET_MS = 40_000;
+/** The purge's resumes: batches until the time budget (DATA-05), never a fixed count. */
+const RESUME_BATCHES_MAX = 400;
+/** Storage deletes running at once: fast enough for a backlog, gentle on storage. */
+const FILE_DELETES_AT_ONCE = 5;
+
+/** Runs `work` on every item, at most `limit` at once (each Worker request has its own budget). */
+async function eachLimited<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const lanes = Array.from({length: Math.min(limit, items.length)}, async () => {
+    while (next < items.length) await work(items[next++]!);
+  });
+  await Promise.all(lanes);
+}
 /** Where an employer renews a listing (the employer area, workstream C). */
 const RENEW_PATH = '/dashboard/employer/jobs';
 
@@ -172,7 +186,13 @@ async function removeFile(requestUrl: string, fileId: string): Promise<boolean> 
   }
 }
 
-/** Deletes resumes past RESUME_RETENTION_DAYS (keeps the application), sweeps stale uploads and attempts. */
+/**
+ * Deletes resumes past RESUME_RETENTION_DAYS (keeps the application) until its time budget, then
+ * applications past APPLICATION_RETENTION_DAYS and email log rows past EMAIL_LOG_RETENTION_DAYS
+ * (PRIV-03), sweeps stale uploads and attempts. Runs every hour (background.json), so a backlog
+ * (storage down for a while, a burst of applications) is caught up within hours; `resumesBacklog`
+ * says one is left after this run.
+ */
 export async function runPurge(db: PrismaClient, requestUrl: string, now = new Date()): Promise<TaskResult> {
   const deadline = Date.now() + BUDGET_MS;
   const retentionCutoff = new Date(now.getTime() - RESUME_RETENTION_DAYS * DAY_MS);
@@ -182,6 +202,7 @@ export async function runPurge(db: PrismaClient, requestUrl: string, now = new D
   let resumesPurged = 0;
   let uploadsSwept = 0;
   let profilesSwept = 0;
+  let applicationsDeleted = 0;
 
   try {
     // 0. Job seeker profiles of deleted accounts (the delete hook missed them): before step 2,
@@ -190,20 +211,21 @@ export async function runPurge(db: PrismaClient, requestUrl: string, now = new D
 
     // 1. Resumes past retention: delete the file FIRST, then clear the fields only if they still
     //    point at it (a failed delete is retried next run; a second run finds nothing).
-    for (let batch = 0; batch < MAX_BATCHES && Date.now() < deadline; batch++) {
+    for (let batch = 0; batch < RESUME_BATCHES_MAX && Date.now() < deadline; batch++) {
       const due = await db.application.findMany({
         where: {createdAt: {lt: retentionCutoff}, resumeFileId: {not: null}, id: {notIn: failedApps}},
         select: {id: true, resumeFileId: true},
         orderBy: [{createdAt: 'asc'}, {id: 'asc'}],
         take: BATCH,
       });
-      for (const app of due) {
-        if (Date.now() >= deadline) break;
+      // A few at once (DATA-05): each is a storage call and three small writes.
+      await eachLimited(due, FILE_DELETES_AT_ONCE, async app => {
+        if (Date.now() >= deadline) return;
         // A profile CV still used by the profile or a newer application: only this application lets go of it.
         const shared = await fileInUse(db, app.resumeFileId!, {applicationIds: [app.id]});
         if (!shared && !(await removeFile(requestUrl, app.resumeFileId!))) {
           failedApps.push(app.id);
-          continue;
+          return;
         }
         const {count} = await db.application.updateMany({
           where: {id: app.id, resumeFileId: app.resumeFileId},
@@ -211,9 +233,14 @@ export async function runPurge(db: PrismaClient, requestUrl: string, now = new D
         });
         await db.resumeUpload.deleteMany({where: {applicationId: app.id}});
         resumesPurged += count;
-      }
+      });
       if (due.length < BATCH) break;
     }
+
+    // 1b. Applications past their retention (PRIV-03), with their upload rows; any file they still
+    //     held is handed to step 2 below, which deletes it in this same run.
+    const appCutoff = new Date(now.getTime() - APPLICATION_RETENTION_DAYS * DAY_MS);
+    applicationsDeleted = (await eraseApplications(db, {createdAt: {lt: appCutoff}}, deadline)).count;
 
     // 2. Uploads never attached to an application, older than a day: the file, then the row.
     for (let batch = 0; batch < MAX_BATCHES && Date.now() < deadline; batch++) {
@@ -255,7 +282,37 @@ export async function runPurge(db: PrismaClient, requestUrl: string, now = new D
     if (n < 5000) break;
   }
 
+  // 4. The email log past its retention (PRIV-03), in bounded deletes on the created_at index.
+  const logCutoff = new Date(now.getTime() - EMAIL_LOG_RETENTION_DAYS * DAY_MS);
+  let emailLogsDeleted = 0;
+  for (let batch = 0; batch < MAX_BATCHES && Date.now() < deadline; batch++) {
+    const n = await db.$executeRaw`
+      DELETE FROM "email_logs" WHERE "id" IN (
+        SELECT "id" FROM "email_logs" WHERE "created_at" < ${logCutoff} ORDER BY "created_at" LIMIT 5000
+      )`;
+    emailLogsDeleted += n;
+    if (n < 5000) break;
+  }
+
+  // Resumes still due after this run (beyond the ones storage refused): the next hourly run goes on.
+  const left = await db.application.findFirst({
+    where: {createdAt: {lt: retentionCutoff}, resumeFileId: {not: null}, id: {notIn: failedApps}},
+    select: {id: true},
+  });
+  const resumesBacklog = left ? 1 : 0;
+  if (resumesBacklog) console.warn('[purge] resumes past retention are left for the next run');
+
   return {
-    summary: {resumesPurged, resumesFailed: failedApps.length, uploadsSwept, uploadsFailed: failedUploads.length, attemptsSwept, profilesSwept},
+    summary: {
+      resumesPurged,
+      resumesFailed: failedApps.length,
+      resumesBacklog,
+      uploadsSwept,
+      uploadsFailed: failedUploads.length,
+      attemptsSwept,
+      profilesSwept,
+      applicationsDeleted,
+      emailLogsDeleted,
+    },
   };
 }

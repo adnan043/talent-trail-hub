@@ -233,12 +233,16 @@ export interface EmailLogRow {
   to: string;
   status: EmailLogStatus;
   error: string | null;
+  /** Another try is planned (OPS-02). */
+  retrying: boolean;
   createdAt: string;
 }
 
 export interface EmailLogPage {
   emails: EmailLogRow[];
   nextBefore: string | null;
+  /** Whether the mail service key and a sender address (`EMAIL_FROM`) are set (BIZ-04). */
+  setup: {mailService: boolean; sender: boolean};
 }
 
 export interface FooterLink {

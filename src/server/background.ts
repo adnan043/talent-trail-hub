@@ -2,6 +2,7 @@ import {audit} from '../platform/auth';
 import {defineBackground, DontRetry} from '../platform/background';
 import {config} from '../platform/config';
 import {getDb} from '../platform/db';
+import {retryBoardEmails} from './board/email';
 import {runExpiry, runPurge, type TaskResult} from './board/tasks';
 
 /**
@@ -16,8 +17,9 @@ import {runExpiry, runPurge, type TaskResult} from './board/tasks';
  * put a whole record (or a secret) in the data.
  *
  * The board's schedules (background.json): `board-expiry` hourly (jobs and featured flags past
- * their date, the 3-days-before reminder), `board-purge` daily at 03:30 UTC (resumes past the
- * retention period, stale uploads, old rate-limit rows). Both are idempotent (src/server/board/tasks.ts).
+ * their date, the 3-days-before reminder), `board-purge` hourly (resumes, applications and
+ * email log rows past their retention periods, stale uploads, old rate-limit rows), `board-email-retry`
+ * every 10 minutes (board emails that failed for a reason that may pass, src/server/board/email.ts). Both are idempotent (src/server/board/tasks.ts).
  */
 
 /** A job has no visitor request: links in emails and platform calls use the site's own address. */
@@ -39,4 +41,5 @@ async function runTask(action: string, task: typeof runExpiry): Promise<TaskResu
 export const background = defineBackground({
   'board-expiry': () => runTask('task.expire_jobs', runExpiry),
   'board-purge': () => runTask('task.purge_resumes', runPurge),
+  'board-email-retry': () => runTask('task.retry_emails', retryBoardEmails),
 });

@@ -820,6 +820,12 @@ model EmailLog {
   /// `sent`, `failed` or `skipped` (no mail service set up).
   status      String   @db.VarChar(8)
   error       String?  @db.VarChar(500)
+  /// OPS-02: a send that failed for a reason that may pass (the mail service down or slow, no key yet)
+  /// is tried again by `board-email-retry` (src/server/board/email.ts). `vars`: the template's values,
+  /// kept only while a retry waits; `retryAt`: when the next try is due (null: no more tries).
+  vars        Json?
+  attempts    Int      @default(1)
+  retryAt     DateTime? @map("retry_at") @db.Timestamptz(3)
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 

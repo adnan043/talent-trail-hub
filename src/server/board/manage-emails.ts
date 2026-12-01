@@ -6,6 +6,8 @@ import type {EmailLogPage, EmailLogStatus} from '../../lib/types-manage';
 import {getAccess, SYSTEM_ROLES} from '../../platform/auth';
 import {problem, requireAuth, requirePermission, withDb, withViewer} from '../../platform/guards';
 import {PERMISSIONS} from '../permissions';
+import {config} from '../../platform/config';
+import {senderOf} from './email';
 
 /**
  * The board's email log (`email_logs`), newest first, keyset by id; filter by status or exact
@@ -49,7 +51,7 @@ async function emailPage(db: PrismaClient, filter: Filter, fullAddresses: boolea
   const to = filter.to;
   const rows = await db.emailLog.findMany({
     where: {...(before ? {id: {lt: before}} : {}), ...(status ? {status} : {}), ...(to ? {to} : {})},
-    select: {id: true, templateKey: true, to: true, status: true, error: true, createdAt: true},
+    select: {id: true, templateKey: true, to: true, status: true, error: true, retryAt: true, createdAt: true},
     orderBy: {id: 'desc'},
     take: PAGE + 1,
   });
@@ -59,9 +61,12 @@ async function emailPage(db: PrismaClient, filter: Filter, fullAddresses: boolea
     to: fullAddresses ? r.to : maskEmail(r.to),
     status: r.status as EmailLogStatus,
     error: r.error,
+    retrying: r.retryAt !== null,
     createdAt: r.createdAt.toISOString(),
   }));
-  return {emails, nextBefore: rows.length > PAGE ? emails.at(-1)!.id : null};
+  // BIZ-04: whether mail can reach real people. Names only, never a secret's value.
+  const setup = {mailService: Boolean(config.ownerSecret('RESEND_API_KEY')), sender: senderOf() !== null};
+  return {emails, nextBefore: rows.length > PAGE ? emails.at(-1)!.id : null, setup};
 }
 
 export const manageEmailRoutes = new Hono()

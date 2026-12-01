@@ -122,7 +122,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     });
 
     const first = await runPurge(db, URL_);
-    expect(first.summary).toEqual({resumesPurged: 1, resumesFailed: 1, uploadsSwept: 1, uploadsFailed: 0, attemptsSwept: 1, profilesSwept: 0});
+    expect(first.summary).toEqual({resumesPurged: 1, resumesFailed: 1, resumesBacklog: 0, uploadsSwept: 1, uploadsFailed: 0, attemptsSwept: 1, profilesSwept: 0, applicationsDeleted: 0, emailLogsDeleted: 0});
     expect(deleted.sort()).toEqual([fileId(1), fileId(4)]);
 
     const apps = await db.application.findMany({orderBy: {id: 'asc'}, select: {id: true, resumeFileId: true, resumeFileName: true}});
@@ -141,10 +141,45 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     expect(second.summary).toMatchObject({resumesPurged: 1, uploadsSwept: 0, attemptsSwept: 0});
     expect(deleted).toEqual([fileId(3)]);
     deleted = [];
-    expect((await runPurge(db, URL_)).summary).toEqual({resumesPurged: 0, resumesFailed: 0, uploadsSwept: 0, uploadsFailed: 0, attemptsSwept: 0, profilesSwept: 0});
+    expect((await runPurge(db, URL_)).summary).toEqual({resumesPurged: 0, resumesFailed: 0, resumesBacklog: 0, uploadsSwept: 0, uploadsFailed: 0, attemptsSwept: 0, profilesSwept: 0, applicationsDeleted: 0, emailLogsDeleted: 0});
     expect(deleted).toEqual([]);
     expect(await db.application.count()).toBe(3);
   });
+  it('DATA-05: a backlog of 1,500 resumes is cleared in one run, not 1,000 a day', async () => {
+    const co = await company();
+    const j = await job(co.id, {expiresAt: new Date(Date.now() + DAY)});
+    const old = new Date(Date.now() - 200 * DAY);
+    await db.application.createMany({
+      data: Array.from({length: 1500}, (_, i) => ({
+        jobId: j.id, name: 'Ana', email: `a${i}@example.com`, consentAt: old, consentText: 'ok',
+        resumeFileId: fileId(1000 + i), resumeFileName: 'cv.pdf', createdAt: old,
+      })),
+    });
+    const run = await runPurge(db, URL_);
+    expect(run.summary).toMatchObject({resumesPurged: 1500, resumesBacklog: 0});
+    expect(await db.application.count({where: {resumeFileId: {not: null}}})).toBe(0);
+  }, 60_000);
+
+  it('PRIV-03: applications past 24 months and email log rows past 90 days are deleted; newer ones stay', async () => {
+    const co = await company();
+    const j = await job(co.id, {expiresAt: new Date(Date.now() + DAY)});
+    const base = {jobId: j.id, name: 'Ana', consentAt: new Date(), consentText: 'ok'};
+    const ancient = await db.application.create({data: {...base, email: 'ancient@example.com', createdAt: new Date(Date.now() - 731 * DAY)}, select: {id: true}});
+    const kept = await db.application.create({data: {...base, email: 'kept@example.com', createdAt: new Date(Date.now() - 700 * DAY)}, select: {id: true}});
+    await db.job.update({where: {id: j.id}, data: {applicationCount: 2}});
+    const log = (to: string, days: number) => ({templateKey: 'application-confirmation', to, status: 'sent', createdAt: new Date(Date.now() - days * DAY)});
+    await db.emailLog.createMany({data: [log('ancient@example.com', 91), log('kept@example.com', 89)]});
+
+    const run = await runPurge(db, URL_);
+    expect(run.summary).toMatchObject({applicationsDeleted: 1, emailLogsDeleted: 1});
+    expect((await db.application.findMany({select: {id: true}})).map(a => a.id)).toEqual([kept.id]);
+    expect(ancient.id).not.toBe(kept.id);
+    expect((await db.job.findUniqueOrThrow({where: {id: j.id}, select: {applicationCount: true}})).applicationCount).toBe(1);
+    expect((await db.emailLog.findMany({select: {to: true}})).map(l => l.to)).toEqual(['kept@example.com']);
+    // A second run finds nothing more.
+    expect((await runPurge(db, URL_)).summary).toMatchObject({applicationsDeleted: 0, emailLogsDeleted: 0});
+  });
+
   it('deletes the job seeker profile and files of an account that is gone, keeping a CV an application uses', async () => {
     const user = (email: string) => db.user.create({data: {email, passwordHash: 'x', name: 'Seeker'}});
     const [gone, failing, alive, applied] = await Promise.all([user('gone@example.com'), user('fail@example.com'), user('alive@example.com'), user('applied@example.com')]);
