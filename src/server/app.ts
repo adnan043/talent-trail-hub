@@ -10,7 +10,7 @@ import {syncPermissions} from '../platform/permission-sync';
 import {authEmailGuard} from './auth-email-guard';
 import {authSettings} from './auth-settings';
 import {signOutOthersOnTwoFactor} from './two-factor-signout';
-import {dropApplicantProfileOnDelete} from './applicant-account-delete';
+import {eraseOnAccountDelete} from './applicant-account-delete';
 import {refuseDemoWrites} from './demo-guard';
 import {refuseNulBytes} from './nul-guard';
 import {checkoutRoutes, membershipRoutes} from './routes/checkout';
@@ -119,7 +119,7 @@ export const app = new Hono()
   // Turning on two-step sign-in signs out every other device (after the kit answers).
   .use('/auth/two-factor/enable', signOutOthersOnTwoFactor)
   // Deleting an account deletes its job seeker profile, photo and CV (after the kit answers).
-  .use('/auth/delete-account', dropApplicantProfileOnDelete)
+  .use('/auth/delete-account', eraseOnAccountDelete)
   .route('/auth', authRoutes(authSettings))
   .route('/admin', adminRoutes)
   .route('/site', siteRoutes)

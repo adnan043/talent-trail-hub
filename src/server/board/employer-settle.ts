@@ -50,18 +50,19 @@ const REFUND_FLAG = 'listing_order.refund_needed';
 
 /** Whether this order was flagged for a refund: it was paid but never moved its job. */
 async function isFlagged(t: PrismaClient, orderId: number): Promise<boolean> {
-  const row = await t.auditEvent.findFirst({where: {targetType: 'listing_order', targetId: String(orderId), action: REFUND_FLAG}, select: {id: true}});
+  const row = await t.listingOrder.findFirst({where: {id: orderId, refundNeededAt: {not: null}}, select: {id: true}});
   return row !== null;
 }
 
 /**
- * Inside a transaction: flags the order once. The advisory lock on the order makes the look and
- * the write one step, so a webhook and a confirm at the same moment still add ONE row (a second
- * row reads as a second refund to make).
+ * Inside a transaction: flags the order once (`refund_needed_at`, listed on the admin's overview
+ * as a refund to make, and on the employer's billing as "refund pending"). The conditional update
+ * is the look and the write in one step, so a webhook and a confirm at the same moment still flag
+ * it ONCE (one audit row, one refund to make).
  */
 async function flagInTransaction(t: PrismaClient, orderId: number, reason: string): Promise<void> {
-  await t.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${REFUND_FLAG}:${orderId}`}))`;
-  if (await isFlagged(t, orderId)) return;
+  const {count} = await t.listingOrder.updateMany({where: {id: orderId, refundNeededAt: null}, data: {refundNeededAt: new Date()}});
+  if (!count) return;
   console.error(`[payments] listing order ${orderId}: ${reason}; refund it in the platform dashboard`);
   await audit(t, {actorUserId: null, action: REFUND_FLAG, target: ['listing_order', orderId], meta: {reason}});
 }
@@ -106,7 +107,7 @@ export async function settleListingOrder(
     // seen here) or waits until this commits (and sees the new status).
     if (order.jobId) await t.$queryRaw`SELECT "id" FROM "jobs" WHERE "id" = ${order.jobId} FOR UPDATE`;
     const job = order.jobId
-      ? await t.job.findUnique({where: {id: order.jobId}, select: {id: true, status: true, publishedAt: true, expiresAt: true, needsReview: true, isFeatured: true, featuredUntil: true}})
+      ? await t.job.findUnique({where: {id: order.jobId}, select: {id: true, status: true, publishedAt: true, expiresAt: true, needsReview: true, isFeatured: true, featuredUntil: true, reviewSince: true}})
       : null;
     if (!job) {
       if (order.amountCents > 0) await flagInTransaction(t, order.id, 'its job no longer exists');
@@ -117,12 +118,15 @@ export async function settleListingOrder(
     if (order.kind === 'renew') {
       const live = job.status === 'published' && job.expiresAt !== null && job.expiresAt > now;
       const down = job.status === 'expired' || job.status === 'closed' || (job.status === 'published' && !live);
+      // In review with its dates set, the listing's clock stopped when the review began
+      // (`reviewSince`): the days left are counted from there, and approval gives them back.
+      const clock = job.status === 'pending_review' && job.reviewSince ? job.reviewSince : now;
       // Still running (live, or in review with time left): the new days are ADDED to what is left,
       // as the admin's extend does. Down: a fresh period from now.
-      const running = (live || job.status === 'pending_review') && job.expiresAt !== null && job.expiresAt > now;
-      const expiresAt = new Date((running ? job.expiresAt!.getTime() : now.getTime()) + order.durationDays * DAY_MS);
+      const running = (live || job.status === 'pending_review') && job.expiresAt !== null && job.expiresAt > clock;
+      const expiresAt = new Date((running ? job.expiresAt!.getTime() : clock.getTime()) + order.durationDays * DAY_MS);
       // Featured days are added to featuring still running, else start now; never past the listing.
-      const featuredFrom = job.isFeatured && job.featuredUntil && job.featuredUntil > now ? job.featuredUntil : now;
+      const featuredFrom = job.isFeatured && job.featuredUntil && job.featuredUntil > clock ? job.featuredUntil : clock;
       const featuredUntil = new Date(
         Math.min(featuredFrom.getTime() + order.durationDays * DAY_MS, expiresAt.getTime())
       );
@@ -133,7 +137,7 @@ export async function settleListingOrder(
         expiryReminderSentAt: null,
         ...(order.includesFeatured ? {isFeatured: true, featuredUntil, listingFeatured: true} : {}),
       };
-      if (running && expiresAt.getTime() > now.getTime() + RENEW_AHEAD_MAX_DAYS * DAY_MS) {
+      if (running && expiresAt.getTime() > clock.getTime() + RENEW_AHEAD_MAX_DAYS * DAY_MS) {
         // Another renewal settled first: this one would book the listing too far ahead.
         refund = `a renewal would list the job more than ${RENEW_AHEAD_MAX_DAYS} days ahead`;
       } else if (live || job.status === 'pending_review') {
@@ -149,7 +153,8 @@ export async function settleListingOrder(
               : 'published';
         await t.job.update({
           where: {id: job.id},
-          data: {...period, status: target, publishedAt: now, rejectionReason: null, needsReview: target !== 'published'},
+          // Into review with its new dates: the clock waits for the approval (BIZ-01).
+          data: {...period, status: target, publishedAt: now, rejectionReason: null, needsReview: target !== 'published', reviewSince: target === 'pending_review' ? now : null},
           select: {id: true},
         });
         moved = true;
@@ -190,7 +195,9 @@ export async function settleListingOrder(
 
 /**
  * A FULL refund (F12), in ONE transaction so a retried event finishes what a failed one began:
- * the order is refunded once, and its job leaves the board (in review → rejected, live → closed).
+ * the order is refunded once. A renewal's refund takes back only the days it added, so the period
+ * paid for before it stays (DATA-04); when nothing would be left, or for a first post's order, the
+ * job leaves the board (in review → rejected, live → closed).
  */
 export async function refundListingOrder(db: PrismaClient, checkoutId: string, refundedAt: Date): Promise<void> {
   await db.$transaction(async tx => {
@@ -200,12 +207,48 @@ export async function refundListingOrder(db: PrismaClient, checkoutId: string, r
     await t.listingOrder.updateMany({where: {checkoutId, status: {in: ['pending', 'failed']}}, data: {status: 'refunded', refundedAt}});
     const {count} = await t.listingOrder.updateMany({where: {checkoutId, status: 'paid'}, data: {status: 'refunded', refundedAt}});
     if (!count) return;
-    const order = await t.listingOrder.findUniqueOrThrow({where: {checkoutId}, select: {id: true, jobId: true, companyId: true}});
+    const order = await t.listingOrder.findUniqueOrThrow({
+      where: {checkoutId},
+      select: {id: true, jobId: true, companyId: true, kind: true, durationDays: true, refundNeededAt: true},
+    });
     // A flagged order never moved its job (a duplicate post, a renewal of a rejected job…): the
     // listing another order paid for stays up when this one is refunded, as the flag asked.
-    if (!order.jobId || (await isFlagged(t, order.id))) return;
+    if (!order.jobId || order.refundNeededAt) return;
+    if (order.kind === 'renew' && (await takeBackRenewal(t, order as typeof order & {jobId: number}, refundedAt))) return;
     await t.job.updateMany({where: {id: order.jobId, status: 'pending_review'}, data: {status: 'rejected', rejectionReason: 'Payment refunded'}});
     await t.job.updateMany({where: {id: order.jobId, status: 'published'}, data: {status: 'closed'}});
     await refreshActiveJobCount(t, order.companyId);
   });
+}
+
+/**
+ * A refunded renewal: its days come off the end of the listing (and off featuring past the new
+ * end). Answers false when that would leave nothing (the renewal was the whole period: the caller
+ * takes the job off the board). In review, the days left count from when the review began.
+ */
+async function takeBackRenewal(
+  t: PrismaClient,
+  order: {id: number; jobId: number; companyId: number; durationDays: number},
+  refundedAt: Date
+): Promise<boolean> {
+  await t.$queryRaw`SELECT "id" FROM "jobs" WHERE "id" = ${order.jobId} FOR UPDATE`;
+  const job = await t.job.findUnique({
+    where: {id: order.jobId},
+    select: {status: true, expiresAt: true, featuredUntil: true, reviewSince: true},
+  });
+  if (!job?.expiresAt || (job.status !== 'published' && job.status !== 'pending_review')) return false;
+  const now = new Date();
+  const clock = job.status === 'pending_review' && job.reviewSince ? job.reviewSince : now;
+  const expiresAt = new Date(job.expiresAt.getTime() - order.durationDays * DAY_MS);
+  if (expiresAt <= clock) return false;
+  const featuredUntil = job.featuredUntil && job.featuredUntil > expiresAt ? expiresAt : job.featuredUntil;
+  await t.job.update({where: {id: order.jobId}, data: {expiresAt, featuredUntil}, select: {id: true}});
+  await audit(t, {
+    actorUserId: null,
+    action: 'listing_order.renewal_refunded',
+    target: ['job', order.jobId],
+    meta: {orderId: order.id, days: order.durationDays, expiresAt: expiresAt.toISOString(), refundedAt: refundedAt.toISOString()},
+  });
+  await refreshActiveJobCount(t, order.companyId);
+  return true;
 }

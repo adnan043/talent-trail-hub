@@ -6,7 +6,7 @@ import type {ActivityRange, ManageActivity} from '../../lib/types-manage';
 import {useMe} from '../shared';
 import {buttonClass, Card, DataTable, EmptyState, ErrorNote, Icon, initials, LoadingBlock, Menu, PageHeader, SegmentedControl, Stat, type Column} from '../ui';
 import {bounded, money} from './format';
-import {activityQuery, moderationQuery, overviewQuery} from './queries';
+import {activityQuery, moderationQuery, overviewQuery, refundsQuery} from './queries';
 
 /**
  * The board admin's dashboard (`/`), Vela design: six tiles, applications per day as a bar
@@ -110,6 +110,8 @@ export function AdminDashboard() {
         />
         <Stat label="Companies" icon="building" value={bounded(o?.companies)} hint="On the board" />
       </div>
+
+      <RefundsCard />
 
       <Card
         title={monthly ? 'Applications per month' : 'Applications per day'}
@@ -327,6 +329,43 @@ function ActivityTable({rows, label, currency}: {rows: Row[]; label: (period: st
 }
 
 const daysSince = (iso: string) => Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000));
+/**
+ * OPS-03: paid orders that never gave what was bought (a second payment for one listing, a late
+ * payment, a renewal past the limit…). Shown only while there are some; each leaves the list when
+ * its refund comes back from the platform.
+ */
+function RefundsCard() {
+  const refunds = useQuery(refundsQuery);
+  const items = refunds.data?.items ?? [];
+  if (refunds.error) return <ErrorNote error={refunds.error} />;
+  if (!items.length) return null;
+  return (
+    <Card
+      title="Refunds to make"
+      description="These orders were paid but could not be used. Refund each one in the platform dashboard; it leaves this list once refunded."
+      actions={<span className="vd-count">{`${items.length}${refunds.data?.more ? '+' : ''}`}</span>}>
+      <ul className="vd-list">
+        {items.map(item => (
+          <li key={item.orderId}>
+            <span className="vd-co" aria-hidden="true">
+              {initials(item.company) || '·'}
+            </span>
+            <span className="vd-cell">
+              <span className="vd-t">
+                {money(item.amountCents, item.currency)} · {item.number}
+              </span>
+              <span className="vd-s">
+                {item.company} · {item.jobTitle ?? 'Job listing'}
+                {item.kind === 'renew' ? ' (renewal)' : ''} · {daysWord(daysSince(item.flaggedAt))}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
 const daysWord = (d: number) => (d === 0 ? 'today' : d === 1 ? '1 day' : `${d} days`);
 
 /** The first jobs of the review queue (shared cache with the nav badge and Moderation). */

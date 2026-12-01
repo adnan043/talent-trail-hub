@@ -1,13 +1,14 @@
 import {Hono, type MiddlewareHandler} from 'hono';
 import {validator} from 'hono/validator';
 
-import type {Bounded, ManageActivity, ManageOverview} from '../../lib/types-manage';
+import type {Bounded, ManageActivity, ManageOverview, ManageRefunds} from '../../lib/types-manage';
 import {requireAuth, requirePermission, withDb, withViewer} from '../../platform/guards';
 import {PERMISSIONS} from '../permissions';
 import {DAY_MS} from './manage-shared';
 import {cachedBoardSettings} from './brand';
 import {cache} from '../../platform/cache';
 import {staffJobWhere} from './applicants';
+import {orderNumber} from './employer-notify';
 
 /**
  * F19 overview numbers and the activity chart. Each is ONE aggregate `$queryRaw` (counted in the
@@ -16,6 +17,7 @@ import {staffJobWhere} from './applicants';
  * couple of minutes old, and nothing per viewer is in them (the route checks the permission first).
  */
 const TOP_JOBS = 5;
+const REFUNDS_SHOWN = 10;
 const REPORT_TTL = 120; // seconds; every admin write clears them (`forgetReportsAfterWrite`)
 const REPORT_PREFIX = 'report:';
 
@@ -92,6 +94,30 @@ export const manageOverviewRoutes = new Hono()
     return c.json(body);
   }
 )
+  // OPS-03: paid orders that never gave what was bought, until they are refunded. Never cached
+  // (it must show a new one at once); a partial index holds only the open ones.
+  .get('/refunds', withViewer, requireAuth, requirePermission(PERMISSIONS.BOARD_REPORTS), withDb, async c => {
+    const rows = await c.var.db.listingOrder.findMany({
+      where: {refundNeededAt: {not: null}, status: 'paid'},
+      orderBy: [{refundNeededAt: 'desc'}, {id: 'desc'}],
+      take: REFUNDS_SHOWN + 1,
+      select: {id: true, kind: true, amountCents: true, currency: true, refundNeededAt: true, company: {select: {name: true}}, job: {select: {title: true}}},
+    });
+    const body: ManageRefunds = {
+      items: rows.slice(0, REFUNDS_SHOWN).map(o => ({
+        orderId: o.id,
+        number: orderNumber(o.id),
+        kind: o.kind === 'renew' ? 'renew' : 'new',
+        company: o.company.name,
+        jobTitle: o.job?.title ?? null,
+        amountCents: o.amountCents,
+        currency: o.currency,
+        flaggedAt: o.refundNeededAt!.toISOString(),
+      })),
+      more: rows.length > REFUNDS_SHOWN,
+    };
+    return c.json(body);
+  })
   .get('/activity', rangeQuery, withViewer, requireAuth, requirePermission(PERMISSIONS.BOARD_REPORTS), withDb, async c => {
     const db = c.var.db;
     const {range} = c.req.valid('query');

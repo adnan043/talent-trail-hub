@@ -15,6 +15,7 @@ import type {
   EmailLogStatus,
   ManageActivity,
   ManageOverview,
+  ManageRefunds,
   ModerationDetail,
   ModerationQueue,
 } from '../../lib/types-manage';
@@ -29,6 +30,11 @@ const m = api.manage;
 export const overviewQuery = queryOptions({
   queryKey: ['manage', 'overview'],
   queryFn: () => read<ManageOverview>(m.overview.$get()),
+});
+
+export const refundsQuery = queryOptions({
+  queryKey: ['manage', 'overview', 'refunds'],
+  queryFn: () => read<ManageRefunds>(m.overview.refunds.$get()),
 });
 
 export const activityQuery = (range: ActivityRange) =>

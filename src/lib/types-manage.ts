@@ -25,6 +25,12 @@ export interface ManageOverview {
   topJobs: {id: number; title: string; slug: string; company: string; views: number; applicants: number}[];
 }
 
+/** `GET /manage/overview/refunds`: paid orders the board owes back (newest first, at most 10). */
+export interface ManageRefunds {
+  items: {orderId: number; number: string; kind: 'new' | 'renew'; company: string; jobTitle: string | null; amountCents: number; currency: string; flaggedAt: string}[];
+  more: boolean;
+}
+
 export type ActivityRange = '7d' | '30d' | '90d' | '12m';
 
 /** The dashboard's activity table: one row per day (or month for `12m`), newest first. */
