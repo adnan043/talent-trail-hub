@@ -1,10 +1,12 @@
 {
   "lists": {
     "board-expiry": {"retries": 2, "concurrency": 1},
-    "board-purge": {"retries": 3, "concurrency": 1}
+    "board-purge": {"retries": 3, "concurrency": 1},
+    "board-email-retry": {"retries": 2, "concurrency": 1}
   },
   "schedules": {
     "board-expiry": {"every": "hour", "label": "Expire jobs and featured listings, send expiry reminders"},
-    "board-purge": {"every": "day", "at": "03:30", "tz": "UTC", "label": "Delete resumes past retention, sweep stale uploads"}
+    "board-purge": {"every": "hour", "label": "Delete resumes, applications and email log rows past retention, sweep stale uploads"},
+    "board-email-retry": {"cron": "*/10 * * * *", "label": "Send again board emails that failed for a passing reason"}
   }
 }

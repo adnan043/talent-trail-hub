@@ -44,7 +44,7 @@ import {PERMISSIONS} from '../permissions';
  */
 type Env = {Variables: {viewer: Viewer; db: PrismaClient}};
 const PAGE = LIMITS.pageSize;
-/** CSV exports: the newest 5,000, read in keyset batches of 500 (only the CSV text is kept). */
+/** CSV exports: the newest 5,000, streamed in keyset batches of 500 (one batch in memory at a time). */
 const EXPORT_MAX = 5000;
 const EXPORT_BATCH = 500;
 const LINK_SECONDS = 600;
@@ -78,28 +78,63 @@ const patchBody = validator('json', (value, c) => {
   return {status, notes};
 });
 
-const csvResponse = (c: Context, csv: string, name: string) =>
-  c.body(csv, 200, {'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': attachment(name)});
-
-/** The newest EXPORT_MAX applications matching `where`, as CSV, built batch by batch. */
-async function exportCsv(db: PrismaClient, where: Prisma.ApplicationWhereInput, withJob: boolean) {
-  const parts = [csvHeader(withJob)];
+/**
+ * The newest EXPORT_MAX applications matching `where`, as a CSV STREAM (DATA-06): one keyset batch
+ * is read and written at a time, so the Worker never holds the whole file. Whether there are more
+ * than EXPORT_MAX is known first (one probe on the same index: the id past the last one exported),
+ * so the answer can say so in its headers (the dashboard tells the person to filter for the rest).
+ * `onDone` gets the number of rows once the last batch is written (the audit row).
+ */
+async function exportCsv(
+  c: Context,
+  db: PrismaClient,
+  where: Prisma.ApplicationWhereInput,
+  withJob: boolean,
+  name: string,
+  onDone: (count: number) => Promise<void>
+) {
+  const past = await db.application.findMany({where, select: {id: true}, orderBy: {id: 'desc'}, skip: EXPORT_MAX, take: 1});
+  const encoder = new TextEncoder();
   let before: number | undefined;
   let count = 0;
-  while (count < EXPORT_MAX) {
-    const rows = await db.application.findMany({
-      where: {...where, ...(before ? {id: {lt: before}} : {})},
-      select: adminApplicationSelect,
-      orderBy: {id: 'desc'},
-      take: Math.min(EXPORT_BATCH, EXPORT_MAX - count),
-    });
-    if (!rows.length) break;
-    parts.push(csvLines(rows.map(r => toApplicantRow(r)), withJob));
-    count += rows.length;
-    before = rows.at(-1)!.id;
-    if (rows.length < EXPORT_BATCH) break;
-  }
-  return {csv: parts.join(''), count};
+  let started = false;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (!started) {
+          started = true;
+          controller.enqueue(encoder.encode(csvHeader(withJob)));
+          return;
+        }
+        const take = Math.min(EXPORT_BATCH, EXPORT_MAX - count);
+        const rows = take > 0
+          ? await db.application.findMany({
+              where: {...where, ...(before ? {id: {lt: before}} : {})},
+              select: adminApplicationSelect,
+              orderBy: {id: 'desc'},
+              take,
+            })
+          : [];
+        if (rows.length) {
+          controller.enqueue(encoder.encode(csvLines(rows.map(r => toApplicantRow(r)), withJob)));
+          count += rows.length;
+          before = rows.at(-1)!.id;
+        }
+        if (rows.length < take || rows.length === 0 || count >= EXPORT_MAX) {
+          // Audited BEFORE the stream ends: once it is closed the Worker may stop.
+          await onDone(count).catch(err => console.warn(`applicants export: not audited (${(err as Error).name})`));
+          controller.close();
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+  return c.body(stream, 200, {
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': attachment(name),
+    ...(past.length ? {'X-Export-Truncated': 'true', 'X-Export-Limit': String(EXPORT_MAX)} : {}),
+  });
 }
 
 /**
@@ -151,9 +186,11 @@ export const applicantRoutes = new Hono<Env>()
     const job = await c.var.db.job.findFirst({where: {...where, id: jobId}, select: {id: true, slug: true}});
     if (!job) return notFound(c);
     const {status} = c.req.valid('query');
-    const {csv, count} = await exportCsv(c.var.db, {jobId, ...(status ? {status} : {})}, false);
-    await audit(c.var.db, {actorUserId: c.var.viewer.id, action: 'applicants_exported', target: ['job', job.id], meta: {count}});
-    return csvResponse(c, csv, `applicants-${job.slug.slice(0, 60)}.csv`);
+    const db = c.var.db;
+    const actorUserId = c.var.viewer.id;
+    return exportCsv(c, db, {jobId, ...(status ? {status} : {})}, false, `applicants-${job.slug.slice(0, 60)}.csv`, count =>
+      audit(db, {actorUserId, action: 'applicants_exported', target: ['job', job.id], meta: {count}})
+    );
   })
 
   .get('/all', listQuery, withViewer, requireAuth, requirePermission(PERMISSIONS.APPLICANT_READ_ALL), withDb, async c => {
@@ -172,9 +209,11 @@ export const applicantRoutes = new Hono<Env>()
   .get('/all/export', listQuery, withViewer, requireAuth, requirePermission(PERMISSIONS.APPLICANT_READ_ALL), withDb, async c => {
     const {status, job} = c.req.valid('query');
     const scope = staffJobWhere(await cachedBoardSettings(c.var.db));
-    const {csv, count} = await exportCsv(c.var.db, {job: scope, ...(job ? {jobId: job} : {}), ...(status ? {status} : {})}, true);
-    await audit(c.var.db, {actorUserId: c.var.viewer.id, action: 'applicants_exported', ...(job ? {target: ['job', job] as [string, number]} : {}), meta: {count}});
-    return csvResponse(c, csv, 'applicants.csv');
+    const db = c.var.db;
+    const actorUserId = c.var.viewer.id;
+    return exportCsv(c, db, {job: scope, ...(job ? {jobId: job} : {}), ...(status ? {status} : {})}, true, 'applicants.csv', count =>
+      audit(db, {actorUserId, action: 'applicants_exported', ...(job ? {target: ['job', job] as [string, number]} : {}), meta: {count}})
+    );
   })
 
   .get('/all/jobs', withViewer, requireAuth, requirePermission(PERMISSIONS.APPLICANT_READ_ALL), withDb, async c => {

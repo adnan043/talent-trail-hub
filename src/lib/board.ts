@@ -84,6 +84,14 @@ export const LIMITS = {
 /** Resumes are deleted this many days after the application (F36); also in the consent text. */
 export const RESUME_RETENTION_DAYS = 180;
 
+/**
+ * PRIV-03: an application itself (name, email, phone, cover note, the employer's notes) is deleted
+ * this many days after it was sent, and the email log's rows after EMAIL_LOG_RETENTION_DAYS. Both are
+ * stated on the privacy page; the owner may change them here (and the policy follows).
+ */
+export const APPLICATION_RETENTION_DAYS = 730;
+export const EMAIL_LOG_RETENTION_DAYS = 90;
+
 /** PDF and DOCX: the platform's storage does not take legacy .doc (`application/msword`). */
 export const RESUME_TYPES = [
   'application/pdf',

@@ -3,7 +3,7 @@ import {type FormEvent, useState} from 'react';
 
 import type {EmailLogRow, EmailLogStatus} from '../../../lib/types-manage';
 import {ago, when} from '../../shared';
-import {Button, Card, type Column, DataTable, EmptyState, ErrorNote, LoadMore, PageHeader, SearchInput, SegmentedControl, StatusBadge, type Tone} from '../../ui';
+import {Button, Card, type Column, DataTable, EmptyState, ErrorNote, LoadMore, Notice, PageHeader, SearchInput, SegmentedControl, StatusBadge, type Tone} from '../../ui';
 import {emailLogQuery} from '../queries';
 
 const TONES: Record<EmailLogStatus, Tone> = {sent: 'success', failed: 'danger', skipped: 'neutral'};
@@ -21,11 +21,17 @@ export function Emails() {
   // The last list stays on screen while a new filter loads (no flash of the empty skeleton).
   const emails = useInfiniteQuery({...emailLogQuery(filter), placeholderData: keepPreviousData});
   const rows = emails.data?.pages.flatMap(page => page.emails);
+  const setup = emails.data?.pages[0]?.setup;
 
   const columns: Column<EmailLogRow>[] = [
     {key: 'template', header: 'Email', cell: e => <span><span className="cell-title">{e.templateKey}</span><span className="cell-sub">{e.to}</span></span>},
     {key: 'status', header: 'Status', width: 'shrink', cell: e => <StatusBadge tone={TONES[e.status]}>{e.status}</StatusBadge>},
-    {key: 'error', header: 'Detail', hideOnMobile: true, cell: e => <span className="muted">{e.error ?? '—'}</span>},
+    {
+      key: 'error',
+      header: 'Detail',
+      hideOnMobile: true,
+      cell: e => <span className="muted">{e.error ?? '—'}{e.retrying ? ' Trying again soon.' : ''}</span>,
+    },
     {key: 'when', header: 'When', width: 'shrink', cell: e => <time className="muted" dateTime={e.createdAt} title={when(e.createdAt)}>{ago(e.createdAt)}</time>},
   ];
   const search = (event: FormEvent) => {
@@ -37,6 +43,16 @@ export function Emails() {
   return (
     <div className="app-page screen-emails">
       <PageHeader title="Email log" description="Every email the board sent itself. Account emails (sign-in, password) are the platform's and are not listed." />
+      {setup && !setup.mailService && (
+        <Notice tone="warning">
+          No mail service is set up, so no board email reaches anyone. Add the RESEND_API_KEY secret; emails from the last few hours are sent again once it is there.
+        </Notice>
+      )}
+      {setup && setup.mailService && !setup.sender && (
+        <Notice tone="warning">
+          No sender address is set: emails go out from the mail service's test sender, which only reaches your own mail service account. Add the EMAIL_FROM secret (for example Board &lt;jobs@your-domain&gt;, a domain verified with the mail service).
+        </Notice>
+      )}
       <div className="toolbar">
         <form role="search" onSubmit={search} noValidate>
           <SearchInput label="Find emails to an exact address" placeholder="Exact address, then Enter" value={to} maxLength={254} autoComplete="off" onChange={e => setTo(e.target.value)} />

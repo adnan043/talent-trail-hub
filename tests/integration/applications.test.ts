@@ -449,6 +449,28 @@ describe.skipIf(!DATABASE_URL)('applications (integration, real Postgres)', () =
       expect((await browser.get(`/site-api/applications/${appId}/photo`)).status).toBe(404);
     }
   });
+  it('DATA-06: a big export streams the newest 5,000 and says it was cut; a small one says nothing', async () => {
+    const now = new Date();
+    await db.application.createMany({
+      data: Array.from({length: 5200}, (_, i) => ({jobId: jobA.id, name: `Cand ${i}`, email: `c${i}@example.test`, consentAt: now, consentText: 'ok'})),
+    });
+    const big = await ownerA.get(`/site-api/applications/jobs/${jobA.id}/applicants/export?status=`);
+    expect(big.status).toBe(200);
+    expect(big.headers.get('x-export-truncated')).toBe('true');
+    expect(big.headers.get('x-export-limit')).toBe('5000');
+    const lines = String(big.json.text).trim().split('\n');
+    expect(lines).toHaveLength(5001); // the header + 5,000 rows
+    expect(lines[1]).toContain('Cand 5199'); // newest first
+    const audited = await db.auditEvent.findMany({where: {action: 'applicants_exported'}, select: {meta: true}});
+    expect(audited).toHaveLength(1);
+    expect(audited[0]!.meta).toMatchObject({count: 5000});
+
+    const small = await ownerA.get(`/site-api/applications/jobs/${jobA.id}/applicants/export?status=shortlisted`);
+    expect(small.status).toBe(200);
+    expect(small.headers.get('x-export-truncated')).toBeNull();
+    expect(String(small.json.text).trim().split('\n')).toHaveLength(1);
+  }, 60_000);
+
   it('staff see a note instead of the form', async () => {
     const path = `/site-api/applications/jobs/${jobA.slug}/can-apply`;
     expect((await admin.get(path)).json).toEqual({canApply: false, reason: 'staff'});

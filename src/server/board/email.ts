@@ -1,4 +1,4 @@
-import type {PrismaClient} from '../../generated/prisma/client';
+import {Prisma, type PrismaClient} from '../../generated/prisma/client';
 import {config} from '../../platform/config';
 import {absoluteLinks, renderEmail} from './emails/render';
 import {TEMPLATES} from './emails/templates';
@@ -50,14 +50,25 @@ const EMAIL = /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]+$/;
 /** `Name <a@b.c>` or `a@b.c`, one line. */
 const FROM = /^(?:[^\r\n<>]{1,80} <[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/;
 
-type Outcome = {status: 'sent' | 'failed' | 'skipped'; error: string | null};
+/** `retry`: the reason may pass (the mail service down or slow, no key yet): try again later (OPS-02). */
+type Outcome = {status: 'sent' | 'failed' | 'skipped'; error: string | null; retry?: boolean};
+
+/** Minutes before each further try; after the last one the email is given up (about 10 hours in all). */
+const RETRY_MINUTES = [10, 30, 60, 180, 360];
+const MAX_ATTEMPTS = RETRY_MINUTES.length + 1;
+const MINUTE_MS = 60_000;
+
+/** The sender the board's emails go out from, or null when `EMAIL_FROM` is missing or not an address. */
+export function senderOf(): string | null {
+  const fromSecret = config.ownerSecret('EMAIL_FROM');
+  return fromSecret && FROM.test(fromSecret.trim()) ? fromSecret.trim() : null;
+}
 
 /** A mail service's error text may quote addresses: never log or store them. */
 const redact = (text: string) => text.replace(/[^\s@<>"']+@[^\s@<>"']+/g, '[email]');
 
 async function deliver(apiKey: string, to: string, message: {subject: string; text: string; html: string}): Promise<Outcome> {
-  const fromSecret = config.ownerSecret('EMAIL_FROM');
-  const from = fromSecret && FROM.test(fromSecret.trim()) ? fromSecret.trim() : DEFAULT_FROM;
+  const from = senderOf() ?? DEFAULT_FROM;
   let res: Response;
   try {
     res = await fetch(RESEND_URL, {
@@ -68,12 +79,13 @@ async function deliver(apiKey: string, to: string, message: {subject: string; te
     });
   } catch (err) {
     const timedOut = (err as Error)?.name === 'TimeoutError';
-    return {status: 'failed', error: timedOut ? 'The mail service did not answer in time.' : 'The mail service could not be reached.'};
+    return {status: 'failed', error: timedOut ? 'The mail service did not answer in time.' : 'The mail service could not be reached.', retry: true};
   }
   const answer = (await res.json().catch(() => null)) as {id?: unknown; message?: unknown} | null;
   if (res.ok && typeof answer?.id === 'string') return {status: 'sent', error: null};
   const why = typeof answer?.message === 'string' ? `: ${redact(answer.message.replace(/\s+/g, ' ')).slice(0, 200)}` : '';
-  return {status: 'failed', error: `The mail service answered ${res.status}${why}`};
+  // Busy or down: worth another try. Any other refusal (a bad key, an unverified domain) is not.
+  return {status: 'failed', error: `The mail service answered ${res.status}${why}`, retry: res.status === 429 || res.status >= 500};
 }
 
 /**
@@ -144,25 +156,28 @@ export async function sendBoardEmail(
   // RFC 2606): not sent, not logged.
   if (isUndeliverable(to)) return;
   let outcome: Outcome;
+  // The template's final values (links absolute), kept on the log row while a retry waits.
+  let vars: Record<string, string> | null = null;
   try {
     const template = TEMPLATES[email.template];
     if (!template) outcome = {status: 'failed', error: 'Unknown email template.'};
     else if (!EMAIL.test(to)) outcome = {status: 'failed', error: 'The recipient is not an email address.'};
     else {
+      const given = email.vars ?? {};
+      const board = settings ?? (await cachedBoardSettings(db));
+      const boardName = given.boardName || board.name;
+      // The employer area is hidden on a single-company board: its links go to the home page.
+      const single = isSingleCompany(board);
+      const links = single
+        ? Object.fromEntries(Object.entries(given).map(([k, v]) => [k, k.endsWith('Url') && v.startsWith('/dashboard/employer') ? '/' : v]))
+        : given;
+      vars = absoluteLinks({...links, boardName}, new URL(requestUrl).origin);
       const apiKey = config.ownerSecret('RESEND_API_KEY');
-      if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.'};
+      // No key yet: tried again once the owner adds it (within the retry window).
+      if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.', retry: true};
       else if (await overCandidateLimit(db, email.template, to)) {
         outcome = {status: 'skipped', error: `This address already got ${CANDIDATE_DAILY} candidate emails today.`};
       } else {
-        const given = email.vars ?? {};
-        const board = settings ?? (await cachedBoardSettings(db));
-        const boardName = given.boardName || board.name;
-        // The employer area is hidden on a single-company board: its links go to the home page.
-        const single = isSingleCompany(board);
-        const links = single
-          ? Object.fromEntries(Object.entries(given).map(([k, v]) => [k, k.endsWith('Url') && v.startsWith('/dashboard/employer') ? '/' : v]))
-          : given;
-        const vars = absoluteLinks({...links, boardName}, new URL(requestUrl).origin);
         outcome = await deliver(apiKey, to, renderEmail(template, vars));
       }
     }
@@ -170,12 +185,78 @@ export async function sendBoardEmail(
     outcome = {status: 'failed', error: `Could not send: ${redact(String((err as Error)?.message ?? err)).slice(0, 200)}`};
   }
   if (outcome.status === 'failed') console.warn(`board email ${email.template} failed: ${outcome.error}`);
+  const retry = Boolean(outcome.retry && vars);
   try {
     await db.emailLog.create({
-      data: {templateKey: String(email.template).slice(0, 40), to, status: outcome.status, error: outcome.error?.slice(0, 500) ?? null},
+      data: {
+        templateKey: String(email.template).slice(0, 40),
+        to,
+        status: outcome.status,
+        error: outcome.error?.slice(0, 500) ?? null,
+        ...(retry ? {vars: vars!, retryAt: new Date(Date.now() + RETRY_MINUTES[0]! * MINUTE_MS)} : {}),
+      },
       select: {id: true},
     });
   } catch (err) {
     console.warn(`board email ${email.template}: the log row was not written (${errorLabel(err)})`);
   }
+}
+
+/**
+ * OPS-02: the board emails waiting for another try (`retry_at` due), each claimed with a conditional
+ * update so two runs never send one twice. Run every 10 minutes by `board-email-retry`
+ * (background.json). A send that works clears the kept values; one that keeps failing is given up
+ * after MAX_ATTEMPTS tries, its values cleared too (nothing personal is kept for retries after that).
+ */
+export async function retryBoardEmails(db: PrismaClient, _siteUrl: string, now = new Date()): Promise<{summary: Record<string, number>}> {
+  const deadline = Date.now() + 40_000;
+  const summary = {emailsResent: 0, emailsStillFailing: 0, emailsGivenUp: 0};
+  for (let batch = 0; batch < 20 && Date.now() < deadline; batch++) {
+    const due = await db.emailLog.findMany({
+      where: {retryAt: {lte: now}},
+      select: {id: true, templateKey: true, to: true, vars: true, attempts: true, retryAt: true},
+      orderBy: [{retryAt: 'asc'}, {id: 'asc'}],
+      take: 20,
+    });
+    for (const row of due) {
+      if (Date.now() >= deadline) break;
+      // Claimed: a lease, so a run cut short leaves it for a later one instead of losing it.
+      const {count} = await db.emailLog.updateMany({where: {id: row.id, retryAt: row.retryAt}, data: {retryAt: new Date(Date.now() + 5 * MINUTE_MS)}});
+      if (!count) continue;
+      const template = TEMPLATES[row.templateKey as BoardEmailTemplate];
+      const vars = row.vars && typeof row.vars === 'object' && !Array.isArray(row.vars) ? (row.vars as Record<string, string>) : null;
+      let outcome: Outcome;
+      if (!template || !vars) outcome = {status: 'failed', error: 'This email can no longer be sent.'};
+      else {
+        const apiKey = config.ownerSecret('RESEND_API_KEY');
+        if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.', retry: true};
+        else {
+          try {
+            outcome = await deliver(apiKey, row.to, renderEmail(template, vars));
+          } catch (err) {
+            outcome = {status: 'failed', error: `Could not send: ${redact(String((err as Error)?.message ?? err)).slice(0, 200)}`};
+          }
+        }
+      }
+      const attempts = row.attempts + 1;
+      const again = outcome.status !== 'sent' && outcome.retry && attempts < MAX_ATTEMPTS;
+      if (outcome.status === 'sent') summary.emailsResent++;
+      else if (again) summary.emailsStillFailing++;
+      else summary.emailsGivenUp++;
+      const error = outcome.status === 'sent' ? null : again ? outcome.error : `${outcome.error ?? 'Not sent.'} No more tries (${attempts}).`;
+      await db.emailLog.update({
+        where: {id: row.id},
+        data: {
+          status: outcome.status,
+          error: error?.slice(0, 500) ?? null,
+          attempts,
+          retryAt: again ? new Date(Date.now() + RETRY_MINUTES[attempts - 1]! * MINUTE_MS) : null,
+          ...(again ? {} : {vars: Prisma.DbNull}),
+        },
+        select: {id: true},
+      });
+    }
+    if (due.length < 20) break;
+  }
+  return {summary};
 }

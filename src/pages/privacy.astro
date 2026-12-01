@@ -1,10 +1,11 @@
 ---
 /**
  * Privacy policy (F36): PRERENDERED placeholder text for the owner to replace (an editor is
- * Release 2). The resume retention period comes from the code constant.
+ * Release 2). The retention periods come from the code constants (src/lib/board.ts), which the
+ * nightly purge applies (src/server/board/tasks.ts).
  */
 import Base from '../layouts/Base.astro';
-import {RESUME_RETENTION_DAYS} from '../lib/board';
+import {APPLICATION_RETENTION_DAYS, EMAIL_LOG_RETENTION_DAYS, RESUME_RETENTION_DAYS} from '../lib/board';
 import {staticContext} from '../server/page';
 import '../styles/board-pages.css';
 
@@ -40,11 +41,11 @@ const name = site?.name ?? 'This job board';
       </section>
       <section aria-labelledby="privacy-3">
         <h2 id="privacy-3">How we use it</h2>
-        <p>An application goes to the employer of the job you applied for: they see your profile and CV alongside it. We email you a confirmation and any status change. We never sell personal data.</p>
+        <p>An application goes to the employer of the job you applied for: they see your profile and CV alongside it. We email you a confirmation when you apply, and again when you are shortlisted, approved or not selected. We never sell personal data.</p>
       </section>
       <section aria-labelledby="privacy-4">
         <h2 id="privacy-4">How long we keep it</h2>
-        <p>The CV attached to an application is deleted from it {RESUME_RETENTION_DAYS} days after you apply, and the employer can no longer open it. Your profile, with its photo and CV, is kept until you replace them or delete your account; deleting your account deletes your profile and the applications you sent, with their CVs. You can ask us to delete all your applications sooner.</p>
+        <p>The CV attached to an application is deleted from it {RESUME_RETENTION_DAYS} days after you apply, and the employer can no longer open it. Your profile, with its photo and CV, is kept until you replace them or delete your account; deleting your account deletes your profile and the applications you sent, with their CVs. An application itself (your name, email, phone, cover note and the employer's notes) is deleted {Math.round(APPLICATION_RETENTION_DAYS / 30.4)} months after you apply, and the log of emails we sent you after {EMAIL_LOG_RETENTION_DAYS} days. You can ask us to delete all your applications sooner.</p>
       </section>
       <section aria-labelledby="privacy-5">
         <h2 id="privacy-5">Your rights</h2>

@@ -12,6 +12,13 @@ import {defineConfig} from 'vitest/config';
  * Use a throwaway database: the integration tests empty its tables.
  */
 // Unit tests run without any of this; `npm test` runs `prisma generate` first.
+
+// CODE-01: where the database suite MUST run (CI, or REQUIRE_DB=1 before a release), a missing
+// test database is an error, never a green run with every integration test skipped.
+if ((process.env.CI || process.env.REQUIRE_DB === '1') && !process.env.TEST_DATABASE_URL) {
+  throw new Error('TEST_DATABASE_URL is not set: the integration tests would be skipped. Point it at a throwaway Postgres database.');
+}
+
 export default defineConfig({
   resolve: {
     alias: [

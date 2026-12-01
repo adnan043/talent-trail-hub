@@ -40,6 +40,9 @@ function useCsv() {
   const toast = useToast();
   return useMutation({
     mutationFn: ({path, name}: {path: string; name: string}) => downloadCsv(path, name),
+    onSuccess: ({truncatedAt}) => {
+      if (truncatedAt) toast.info(`The file holds the newest ${truncatedAt.toLocaleString('en-US')} applicants only. Filter by status to export the rest.`);
+    },
     onError: error => toast.danger(error.message),
   });
 }
