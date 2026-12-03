@@ -1,42 +1,56 @@
 ---
-/** Terms of use (F36): PRERENDERED placeholder text for the owner to replace (editor: Release 2). */
+/**
+ * Terms of use (F36, BIZ-10 audit 3): PRERENDERED. Who runs the board comes from `LEGAL`
+ * (src/content/site.ts, example values until the owner sets theirs). The refund rules here are the
+ * code's (src/server/board/employer-settle.ts): change both together.
+ */
 import Base from '../layouts/Base.astro';
+import {LEGAL} from '../content/site';
 import {staticContext} from '../server/page';
 import '../styles/board-pages.css';
 
 export const prerender = true;
 const {site, viewer} = await staticContext(Astro.request);
 const name = site?.name ?? 'This job board';
+const updated = new Date(`${LEGAL.updated}T00:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'});
 ---
 
 <Base site={site} viewer={viewer} isStatic title="Terms of use" description={`The terms for using ${name}: for candidates searching and applying, and for employers posting jobs.`}>
   <main id="main" tabindex="-1" class="wrap bp-page">
-    <div class="bp-alert bp-alert-note lg-alert" role="note">
-      <svg class="bp-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></svg>
-      <p><strong>Placeholder text: the board owner replaces it with their own terms before launch.</strong></p>
-    </div>
     <header class="bp-header">
       <div>
         <p class="bp-eyebrow">Legal</p>
         <h1>Terms of use</h1>
+        <p>Last updated <time datetime={LEGAL.updated}>{updated}</time></p>
       </div>
     </header>
     <div class="lg-body">
       <section aria-labelledby="terms-1">
-        <h2 id="terms-1">Using the board</h2>
-        <p>Candidates search and apply for free. Employers are responsible for their listings being accurate, lawful and for real jobs.</p>
+        <h2 id="terms-1">Who we are</h2>
+        <p><span data-brand-text="{name}">{name}</span> is run by {LEGAL.business}, {LEGAL.address}. Contact: <a href={`mailto:${LEGAL.contactEmail}`}>{LEGAL.contactEmail}</a>.</p>
       </section>
       <section aria-labelledby="terms-2">
-        <h2 id="terms-2">No endorsement</h2>
-        <p><span data-brand-text="{name}">{name}</span> does not endorse any employer or guarantee any job, salary or hiring outcome. Check every offer before you share personal details or money.</p>
+        <h2 id="terms-2">Using the board</h2>
+        <p>Candidates search and apply for free. Employers are responsible for their listings being accurate, lawful and for real jobs. Our moderators may review a job before it goes live and reject it with a reason; we may close or delete a listing, or block a company, that breaks these terms.</p>
       </section>
       <section aria-labelledby="terms-3">
-        <h2 id="terms-3">Listings and payments</h2>
-        <p>Paid listings run for the period of the plan bought. We may review, edit the presentation of, or remove listings that break these terms; refunds follow the plan's conditions.</p>
+        <h2 id="terms-3">No endorsement</h2>
+        <p>We do not endorse any employer or guarantee any job, salary or hiring outcome. Check every offer before you share personal details or money.</p>
       </section>
       <section aria-labelledby="terms-4">
-        <h2 id="terms-4">Changes</h2>
-        <p>We may update these terms. The date of the latest change is shown on this page.</p>
+        <h2 id="terms-4">Listings and payments</h2>
+        <p>A paid listing runs for the number of days of the plan you bought, counted from when it goes live; days spent waiting for review are not counted.</p>
+        <ul>
+          <li><strong>Rejected before it went live:</strong> if our moderators reject a new paid listing, you can fix it and send it again. If you don't, we refund your payment in full.</li>
+          <li><strong>Closed by you:</strong> if you close a listing yourself (or delete your account), the days it had left are not refunded.</li>
+          <li><strong>Closed or removed by us:</strong> if we close or delete your listing, we refund the payment for the listing period that was still running.</li>
+          <li><strong>Paid twice:</strong> a second payment for the same listing, or one for a checkout you had already left, is refunded.</li>
+        </ul>
+        <p>Refunds go back to the way you paid; you see them as "Refunded" in your billing.</p>
+      </section>
+      <section aria-labelledby="terms-5">
+        <h2 id="terms-5">Changes</h2>
+        <p>We may update these terms. The date at the top of this page shows when they last changed.</p>
       </section>
     </div>
   </main>

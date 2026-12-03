@@ -319,7 +319,7 @@ function RejectDialog({
         <Field label="Reason" id="f-reason" error={form.error('reason')} hint={`3 to ${LIMITS.rejectionReason} characters.`}>
           <textarea {...form.field('reason')} rows={4} maxLength={LIMITS.rejectionReason + 50} placeholder="Tell the employer what to fix before it can go live." />
         </Field>
-        {paid && <Notice tone="warning">This job was paid for. There is no refund from here: refund the order in the platform dashboard if one is due.</Notice>}
+        {paid && <Notice tone="warning">This job was paid for. If it never went live, rejecting it lists the payment under Refunds to make until the employer fixes it and it is approved. Refunds are made in the platform dashboard.</Notice>}
         {reject.error && !(reject.error instanceof ApiError && Object.keys(reject.error.fields).length) && <ErrorNote error={reject.error} />}
       </form>
     </Modal>

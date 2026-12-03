@@ -62,7 +62,7 @@ export function EmployerBilling() {
       <PageHeader title="Billing" description="Your orders and receipts, newest first." />
       {rows?.some(o => o.refundPending) && (
         <Notice tone="info">
-          An order marked "Paid, refund due" was paid but could not be used (for example, a second payment for the same listing). The board will refund it; it shows as Refunded once that is done.
+          An order marked "Paid, refund due" is owed back: a second payment for the same listing, a post the board rejected before it went live (fix it and send it again to keep it instead), or a listing the board closed with paid days left. The board will refund it; it shows as Refunded once that is done.
         </Notice>
       )}
       <Card flush>
