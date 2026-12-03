@@ -55,7 +55,7 @@ const id = `apply-${job.id}`;
         <div class="apply-step" data-apply-choose hidden>
           <p class="apply-lead">Set up your job seeker profile first: your photo and CV (your email comes from your account). It takes a minute, and then you come back here.</p>
           <div class="apply-actions">
-            <a class="vd-apply" href={`/dashboard/welcome?as=applicant&next=${encodeURIComponent(`/jobs/${job.slug}/#apply`)}`}>Set up my profile</a>
+            <a class="vd-apply" data-welcome-applicant href={`/dashboard/welcome?as=applicant&next=${encodeURIComponent(`/jobs/${job.slug}/#apply`)}`}>Set up my profile</a>
           </div>
         </div>
 

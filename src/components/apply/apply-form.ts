@@ -8,6 +8,7 @@
 import {LIMITS} from '../../lib/board';
 import {bindForm, postJson} from '../../lib/form';
 import {rules} from '../../lib/rules';
+import {markWelcomeApplicant} from '../../lib/welcome-mark';
 import {appliedCard, type CanApplyAnswer, missingLabel} from '../../lib/types-profile';
 import {siteFetch} from '../../platform/browser';
 
@@ -155,6 +156,11 @@ export function bindApplySections() {
     section.dataset.bound = '1';
     const slug = section.dataset.slug ?? '';
     bindClicks(section, slug);
+    // "Set up my profile": the visitor's own click on this site is the welcome step's proof
+    // (src/lib/welcome-mark.ts), so it sets the profile up without asking again.
+    section.querySelectorAll<HTMLAnchorElement>('[data-welcome-applicant]').forEach(link => {
+      link.addEventListener('click', () => markWelcomeApplicant());
+    });
     const form = section.querySelector<HTMLFormElement>('[data-apply-form]');
     if (!form) return;
     bindApplyForm(form, slug);

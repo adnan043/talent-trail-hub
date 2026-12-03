@@ -58,7 +58,7 @@ export function AdminDashboard() {
             <Menu
               field
               align="end"
-              label="Time range"
+              label={`${RANGES.find(item => item.value === range)?.label ?? 'Range'}, time range`}
               trigger={RANGES.find(item => item.value === range)?.label}
               items={RANGES.map(item => ({label: item.label, checked: item.value === range, onSelect: () => setRange(item.value)}))}
             />
@@ -232,6 +232,7 @@ function ActivityChart({rows, label}: {rows: Row[]; label: (period: string, shor
     tip.current.style.top = `${plot.current.clientHeight - Math.max(h, 2)}px`;
   }, [hover, rows, count, top]);
 
+  const describe = (row: Row) => `${label(row.period)}: ${plural(row.applications, 'application')}, ${plural(row.jobsPublished, 'job')} published`;
   const summary = peak
     ? `Bar chart of applications from ${label(rows[0]!.period, true)} to ${label(rows[rows.length - 1]!.period, true)}. Peak of ${peak.applications} on ${label(peak.period, true)}.`
     : 'No activity in this period.';
@@ -245,27 +246,44 @@ function ActivityChart({rows, label}: {rows: Row[]; label: (period: string, shor
           ))}
         </div>
         <div className="vd-plot" ref={plot} onMouseLeave={() => setHover(null)}>
-          <svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label={summary}>
+          {/* One tab stop (audit UI-12): the arrow keys move along the bars, and the bar read out below. */}
+          <svg
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label={rows.length ? `${summary} Use the left and right arrow keys to read each day.` : summary}
+            tabIndex={rows.length ? 0 : undefined}
+            onKeyDown={event => {
+              if (!rows.length) return;
+              const last = rows.length - 1;
+              const at = hover ?? -1;
+              const to =
+                event.key === 'ArrowRight' ? Math.min(last, at + 1)
+                : event.key === 'ArrowLeft' ? (at < 0 ? last : Math.max(0, at - 1))
+                : event.key === 'Home' ? 0
+                : event.key === 'End' ? last
+                : null;
+              if (to === null) return;
+              event.preventDefault();
+              setHover(to);
+            }}
+            onBlur={() => setHover(null)}>
             {[25, 50, 75, 100].map(p => (
               <line key={p} className="vd-grid" x1="0" x2="100" y1={100 - p} y2={100 - p} />
             ))}
             {rows.map((row, i) => {
               const h = Math.max((row.applications / top) * 100, 0.6);
               return (
-                <g
-                  key={row.period}
-                  className="vd-col"
-                  tabIndex={0}
-                  aria-label={`${label(row.period)}: ${plural(row.applications, 'application')}, ${plural(row.jobsPublished, 'job')} published`}
-                  onMouseEnter={() => setHover(i)}
-                  onFocus={() => setHover(i)}
-                  onBlur={() => setHover(null)}>
+                <g key={row.period} className={hover === i ? 'vd-col is-on' : 'vd-col'} onMouseEnter={() => setHover(i)}>
                   <rect className="vd-bar-bg" x={i * slot + 0.1} y="0" width={slot - 0.2} height="100" rx="0.6" />
                   <rect className="vd-bar" x={i * slot + (slot - bar) / 2} y={100 - h} width={bar} height={h} rx="0.5" />
                 </g>
               );
             })}
           </svg>
+          <p className="visually-hidden" aria-live="polite">
+            {hover !== null && rows[hover] ? describe(rows[hover]) : ''}
+          </p>
           {hover !== null && rows[hover] && (
             <div className="vd-tip" ref={tip} aria-hidden="true">
               <small>{label(rows[hover].period)}</small>

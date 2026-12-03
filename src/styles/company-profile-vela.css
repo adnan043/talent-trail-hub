@@ -560,23 +560,22 @@
   margin: 0;
 }
 
+/* Each fact is a <div> holding only its <dt> and <dd> (valid <dl>, audit UI-13); the icon sits in
+   the <dt> and is placed in the left gutter. */
 .vc-glance dl > div {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 14px 0;
-  border-top: 1px solid rgba(21, 25, 34, 0.06);
-}
-
-.vc-glance dl > div > div {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  padding: 14px 0 14px 46px;
+  border-top: 1px solid rgba(21, 25, 34, 0.06);
 }
 
 .vc-glance-icon {
-  flex: none;
+  position: absolute;
+  left: 0;
+  top: 14px;
   width: 34px;
   height: 34px;
   border-radius: 10px;

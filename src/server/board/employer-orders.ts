@@ -26,6 +26,7 @@ const DEFAULT_FREE = {tierId: null, name: 'Free listing', priceKey: null, priceC
 
 export {orderNumber};
 export {flagForRefund, refundListingOrder, settleListingOrder} from './employer-settle';
+import {isNeverDelivered} from './employer-settle';
 
 export async function activeTiers(db: PrismaClient, settings: BoardSettings): Promise<TierOption[]> {
   const rows = await db.listingTier.findMany({
@@ -254,7 +255,7 @@ const orderSelect = {
   currency: true,
   receiptUrl: true,
   refundNeededAt: true,
-  job: {select: {title: true}},
+  job: {select: {title: true, publishedAt: true, status: true}},
 } as const;
 
 type OrderRow = {
@@ -271,7 +272,7 @@ type OrderRow = {
   currency: string;
   receiptUrl: string | null;
   refundNeededAt: Date | null;
-  job: {title: string} | null;
+  job: {title: string; publishedAt: Date | null; status: string} | null;
 };
 
 export const toOrderRow = (o: OrderRow): EmployerOrderRow => ({
@@ -289,8 +290,8 @@ export const toOrderRow = (o: OrderRow): EmployerOrderRow => ({
   amountCents: o.amountCents,
   currency: o.currency,
   receiptUrl: o.receiptUrl,
-  // Paid, but it never did what was bought: the board owes it back (OPS-03).
-  refundPending: o.status === 'paid' && o.refundNeededAt !== null,
+  // Paid, but it never did what was bought: the board owes it back (OPS-03, BIZ-02).
+  refundPending: (o.status === 'paid' && o.refundNeededAt !== null) || isNeverDelivered(o),
 });
 
 /** Billing (F18): the company's paid and refunded orders, newest first. */

@@ -41,7 +41,22 @@ export interface BoardEmail {
   to: string;
   /** Values for the template (`{{jobTitle}}`): plain text, escaped by the renderer. */
   vars: Record<string, string>;
+  /**
+   * The account this email is for, when the address alone can't say (a candidate's email: an old
+   * guest application has no account). Kept with a waiting retry, which is dropped once that
+   * account is gone (CODE-05).
+   */
+  accountId?: number | null;
+  /** The application a `new-applicant` email is about: its waiting retry is dropped when that application is erased (PRIV-02). */
+  applicationId?: number | null;
 }
+
+/**
+ * Keys kept with a waiting retry's values that are not template values (the renderer ignores them):
+ * who the email is for and what it is about, so an erasure or a deleted account stops the retry.
+ */
+export const ACCOUNT_KEY = '_accountId';
+export const APPLICATION_KEY = '_applicationId';
 
 const RESEND_URL = 'https://api.resend.com/emails';
 const DEFAULT_FROM = 'onboarding@resend.dev';
@@ -171,7 +186,11 @@ export async function sendBoardEmail(
       const links = single
         ? Object.fromEntries(Object.entries(given).map(([k, v]) => [k, k.endsWith('Url') && v.startsWith('/dashboard/employer') ? '/' : v]))
         : given;
-      vars = absoluteLinks({...links, boardName}, new URL(requestUrl).origin);
+      vars = {
+        ...absoluteLinks({...links, boardName}, new URL(requestUrl).origin),
+        ...(email.accountId ? {[ACCOUNT_KEY]: String(email.accountId)} : {}),
+        ...(email.applicationId ? {[APPLICATION_KEY]: String(email.applicationId)} : {}),
+      };
       const apiKey = config.ownerSecret('RESEND_API_KEY');
       // No key yet: tried again once the owner adds it (within the retry window).
       if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.', retry: true};
@@ -202,6 +221,37 @@ export async function sendBoardEmail(
   }
 }
 
+type DueRow = {id: bigint; templateKey: string; to: string; vars: Prisma.JsonValue};
+
+/**
+ * CODE-05: the waiting rows whose recipient account is gone (two queries per batch, never one per row).
+ * A row that names its account (`_accountId`) needs that account; any other row to an account email
+ * (every template but the candidate ones, which may go to an old guest application's address)
+ * needs an account with that address.
+ */
+async function recipientsGone(db: PrismaClient, rows: DueRow[]): Promise<Set<bigint>> {
+  const accountOf = new Map<bigint, number>();
+  const byAddress: DueRow[] = [];
+  for (const row of rows) {
+    const vars = row.vars && typeof row.vars === 'object' && !Array.isArray(row.vars) ? (row.vars as Record<string, unknown>) : {};
+    const id = Number(vars[ACCOUNT_KEY]);
+    if (Number.isSafeInteger(id) && id > 0) accountOf.set(row.id, id);
+    else if (!CANDIDATE_TEMPLATES.includes(row.templateKey)) byAddress.push(row);
+  }
+  const ids = [...new Set(accountOf.values())];
+  const addresses = [...new Set(byAddress.map(r => r.to))];
+  const [byId, byEmail] = await Promise.all([
+    ids.length ? db.user.findMany({where: {id: {in: ids}}, select: {id: true}}) : [],
+    addresses.length ? db.user.findMany({where: {email: {in: addresses}}, select: {email: true}}) : [],
+  ]);
+  const liveIds = new Set(byId.map(u => u.id));
+  const liveEmails = new Set(byEmail.map(u => u.email.toLowerCase()));
+  const gone = new Set<bigint>();
+  for (const [rowId, id] of accountOf) if (!liveIds.has(id)) gone.add(rowId);
+  for (const row of byAddress) if (!liveEmails.has(row.to)) gone.add(row.id);
+  return gone;
+}
+
 /**
  * OPS-02: the board emails waiting for another try (`retry_at` due), each claimed with a conditional
  * update so two runs never send one twice. Run every 10 minutes by `board-email-retry`
@@ -218,6 +268,7 @@ export async function retryBoardEmails(db: PrismaClient, _siteUrl: string, now =
       orderBy: [{retryAt: 'asc'}, {id: 'asc'}],
       take: 20,
     });
+    const gone = await recipientsGone(db, due);
     for (const row of due) {
       if (Date.now() >= deadline) break;
       // Claimed: a lease, so a run cut short leaves it for a later one instead of losing it.
@@ -227,6 +278,8 @@ export async function retryBoardEmails(db: PrismaClient, _siteUrl: string, now =
       const vars = row.vars && typeof row.vars === 'object' && !Array.isArray(row.vars) ? (row.vars as Record<string, string>) : null;
       let outcome: Outcome;
       if (!template || !vars) outcome = {status: 'failed', error: 'This email can no longer be sent.'};
+      // The account it was for is gone: that person is never emailed again (as the direct sends).
+      else if (gone.has(row.id)) outcome = {status: 'skipped', error: 'Not sent: the account it was for is deleted.'};
       else {
         const apiKey = config.ownerSecret('RESEND_API_KEY');
         if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.', retry: true};

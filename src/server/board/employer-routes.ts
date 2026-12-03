@@ -7,7 +7,7 @@ import {readJobValues} from '../../lib/job-input';
 import type {EmployerReceipt} from '../../lib/types-employer';
 import {problem} from '../../platform/guards';
 import {BLOCKED, type EmployerEnv, refreshActiveJobCount} from './employer';
-import {effectiveStatus, findOwnJob, isEditable, jobData, RENEWABLE, setJobTags, listOwnJobs, toJobDetail, validateJob} from './employer-jobs';
+import {effectiveStatus, findOwnJob, hasPaidOrder, isEditable, jobData, RENEWABLE, setJobTags, listOwnJobs, toJobDetail, validateJob} from './employer-jobs';
 import {RENEW_AHEAD_MAX_DAYS} from './employer-settle';
 import {chooseTier, findOwnOrder, listOwnOrders, startListing, toOrderRow} from './employer-orders';
 import {submissionTarget} from './lifecycle';
@@ -80,7 +80,7 @@ export const employerJobRoutes = new Hono<Env>()
     if (!company || !job) return c.json(NOT_FOUND, 404);
     if (company.isBlocked) return c.json(BLOCKED, 403);
     const status = effectiveStatus(job);
-    if (!isEditable(status)) return c.json(problem('not_editable', 'This job can no longer be edited.'), 409);
+    if (!isEditable(status, hasPaidOrder(job))) return c.json(problem('not_editable', 'This job can no longer be edited.'), 409);
     // The settings from the database, never the Site Cache: they decide whether the edit skips review.
     // The job's own category stays valid although the admin hid it since (as the admin's edit does).
     const [checked, settings] = await Promise.all([validateJob(db, c.req.valid('json').job, job.categoryId), getBoardSettings(db)]);
@@ -102,8 +102,18 @@ export const employerJobRoutes = new Hono<Env>()
         SELECT "status", "expires_at" AS "expiresAt" FROM "jobs" WHERE "id" = ${job.id} FOR UPDATE`;
       if (!row) return null;
       const current = effectiveStatus(row);
-      if (!isEditable(current)) return null;
+      // A rejected job is resubmitted only while it is still paid for, read under the lock so a
+      // refund landing now is seen (BIZ-01).
+      const paid = current === 'rejected' ? (await t.listingOrder.count({where: {jobId: job.id, status: 'paid'}})) > 0 : false;
+      if (!isEditable(current, paid)) return null;
       const content = {...base, needsReview: !(target === 'published' && current === 'published')};
+      if (current === 'rejected') {
+        // Fixed after a rejection: always back to the moderator (whatever the board's mode), its
+        // listing clock still stopped where the review began (`reviewSince`, kept by the rejection).
+        await t.job.update({where: {id: job.id}, data: {...content, needsReview: true, status: 'pending_review', rejectionReason: null}, select: {id: true}});
+        await setJobTags(t, job.id, checked.columns.tags);
+        return true;
+      }
       const moved = current === 'published' && target === 'pending_review';
       // Off the board for review: its listing clock stops until the approval (BIZ-01).
       await t.job.update({where: {id: job.id}, data: moved ? {...content, status: 'pending_review', reviewSince: new Date()} : content, select: {id: true}});

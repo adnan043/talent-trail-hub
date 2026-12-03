@@ -50,8 +50,12 @@ export const manageCompanyRoutes = new Hono()
         return c.json(problem('owner_company', 'This company runs the board. Choose another owner company in the board settings first.'), 409);
       }
     }
-    if (company.isBlocked === on) return c.json(stateOf(company));
-    const saved = await db.company.update({where: {id}, data: {isBlocked: on}, select});
+    if (company.isBlocked === on) {
+      // The admin's choice wins over the block made when the owner was suspended (BIZ-03).
+      await db.company.updateMany({where: {id, ownerSuspended: true}, data: {ownerSuspended: false}});
+      return c.json(stateOf(company));
+    }
+    const saved = await db.company.update({where: {id}, data: {isBlocked: on, ownerSuspended: false}, select});
     await audit(db, {...(await actorOf(c)), action: on ? 'company_blocked' : 'company_unblocked', target: ['company', id]});
     return c.json(stateOf(saved));
   })

@@ -122,7 +122,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     });
 
     const first = await runPurge(db, URL_);
-    expect(first.summary).toEqual({resumesPurged: 1, resumesFailed: 1, resumesBacklog: 0, uploadsSwept: 1, uploadsFailed: 0, attemptsSwept: 1, profilesSwept: 0, applicationsDeleted: 0, emailLogsDeleted: 0});
+    expect(first.summary).toEqual({resumesPurged: 1, resumesFailed: 1, resumesBacklog: 0, uploadsSwept: 1, uploadsFailed: 0, attemptsSwept: 1, profilesSwept: 0, applicationsDeleted: 0, orphanApplicationsDeleted: 0, emailLogsDeleted: 0});
     expect(deleted.sort()).toEqual([fileId(1), fileId(4)]);
 
     const apps = await db.application.findMany({orderBy: {id: 'asc'}, select: {id: true, resumeFileId: true, resumeFileName: true}});
@@ -141,7 +141,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     expect(second.summary).toMatchObject({resumesPurged: 1, uploadsSwept: 0, attemptsSwept: 0});
     expect(deleted).toEqual([fileId(3)]);
     deleted = [];
-    expect((await runPurge(db, URL_)).summary).toEqual({resumesPurged: 0, resumesFailed: 0, resumesBacklog: 0, uploadsSwept: 0, uploadsFailed: 0, attemptsSwept: 0, profilesSwept: 0, applicationsDeleted: 0, emailLogsDeleted: 0});
+    expect((await runPurge(db, URL_)).summary).toEqual({resumesPurged: 0, resumesFailed: 0, resumesBacklog: 0, uploadsSwept: 0, uploadsFailed: 0, attemptsSwept: 0, profilesSwept: 0, applicationsDeleted: 0, orphanApplicationsDeleted: 0, emailLogsDeleted: 0});
     expect(deleted).toEqual([]);
     expect(await db.application.count()).toBe(3);
   });
@@ -193,8 +193,10 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     });
     const co = await company();
     const j = await job(co.id, {expiresAt: new Date(Date.now() + DAY)});
+    // An application with no account (an older guest one) that shares the CV: never swept with the
+    // deleted accounts' applications (CODE-03), so the CV stays while it uses it.
     await db.application.create({
-      data: {jobId: j.id, applicantUserId: applied.id, name: 'Seeker', email: 'applied@example.com', consentAt: new Date(), consentText: 'ok', resumeFileId: fileId(14), resumeFileName: 'cv.pdf'},
+      data: {jobId: j.id, applicantUserId: null, name: 'Seeker', email: 'applied@example.com', consentAt: new Date(), consentText: 'ok', resumeFileId: fileId(14), resumeFileName: 'cv.pdf'},
     });
     // The account-delete hook never ran for these (no foreign key: the profiles stay behind).
     await db.user.deleteMany({where: {id: {in: [gone.id, failing.id, applied.id]}}});
@@ -213,5 +215,38 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     expect(deleted).toEqual([fileId(12)]);
     expect(await db.resumeUpload.count()).toBe(0);
     expect((await db.application.findFirstOrThrow({select: {resumeFileId: true}})).resumeFileId).toBe(fileId(14));
+  });
+
+  it('CODE-03: applications of a deleted account are erased by the purge, with their CV and email log rows; others stay', async () => {
+    const user = (email: string) => db.user.create({data: {email, passwordHash: 'x', name: 'Seeker'}});
+    const [gone, alive] = await Promise.all([user('gone-app@example.com'), user('alive-app@example.com')]);
+    const co = await company();
+    const [j1, j2] = await Promise.all([job(co.id, {expiresAt: new Date(Date.now() + DAY)}), job(co.id, {expiresAt: new Date(Date.now() + DAY)})]);
+    const base = {consentAt: new Date(), consentText: 'ok', resumeFileName: 'cv.pdf'};
+    await db.application.createMany({
+      data: [
+        {...base, jobId: j1.id, applicantUserId: gone.id, name: 'Gone', email: 'gone-app@example.com', resumeFileId: fileId(20)},
+        {...base, jobId: j2.id, applicantUserId: gone.id, name: 'Gone', email: 'gone-app@example.com', resumeFileId: fileId(20)},
+        {...base, jobId: j1.id, applicantUserId: alive.id, name: 'Alive', email: 'alive-app@example.com', resumeFileId: fileId(21)},
+        {...base, jobId: j2.id, applicantUserId: null, name: 'Guest', email: 'guest@example.com', resumeFileId: fileId(22)},
+      ],
+    });
+    await db.job.updateMany({where: {id: {in: [j1.id, j2.id]}}, data: {applicationCount: 2}});
+    await db.emailLog.createMany({
+      data: [
+        {templateKey: 'application-confirmation', to: 'gone-app@example.com', status: 'sent'},
+        {templateKey: 'application-confirmation', to: 'alive-app@example.com', status: 'sent'},
+      ],
+    });
+    // The account went, and the hook's erase failed (nothing else ever ran for it).
+    await db.user.delete({where: {id: gone.id}});
+
+    const first = await runPurge(db, URL_);
+    expect(first.summary.orphanApplicationsDeleted).toBe(2);
+    expect((await db.application.findMany({select: {name: true}, orderBy: {id: 'asc'}})).map(a => a.name)).toEqual(['Alive', 'Guest']);
+    expect(deleted).toEqual([fileId(20)]);
+    expect((await db.emailLog.findMany({select: {to: true}})).map(e => e.to)).toEqual(['alive-app@example.com']);
+    expect((await db.job.findMany({select: {applicationCount: true}})).map(j => j.applicationCount)).toEqual([1, 1]);
+    expect((await runPurge(db, URL_)).summary.orphanApplicationsDeleted).toBe(0);
   });
 });

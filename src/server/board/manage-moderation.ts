@@ -17,7 +17,8 @@ import {isSingleCompany} from './settings';
 /**
  * F20 moderation: the queue (oldest first), one job's review page, approve and reject. The admin
  * reviews employer content as it is: there is no edit here. Approving an edit of a live job keeps
- * its dates; rejecting a paid job says to refund it in the platform dashboard (no refund API).
+ * its dates; a rejected job can be fixed and sent again by its employer while it is still paid for,
+ * its paid days kept (BIZ-01); a paid job that never went live is listed as a refund to make.
  */
 const PAGE = 50;
 const HISTORY = 50;
@@ -251,7 +252,8 @@ export const manageModerationRoutes = new Hono()
           job.featuredUntil && job.featuredUntil > job.reviewSince
             ? new Date(Math.min(job.featuredUntil.getTime() + paused, end.getTime()))
             : job.featuredUntil;
-        await tx.job.update({where: {id}, data: {expiresAt: end, featuredUntil}, select: {id: true}});
+        // A new end date: the "expires soon" reminder is due again for it (BIZ-08).
+        await tx.job.update({where: {id}, data: {expiresAt: end, featuredUntil, expiryReminderSentAt: null}, select: {id: true}});
       }
       const done = await publishJob(tx as unknown as PrismaClient, id, {from: ['pending_review'], keepDates: keep, now});
       // What the moderator saw is now approved: no changes wait for review.
@@ -317,8 +319,10 @@ export const manageModerationRoutes = new Hono()
     if (!job) return notFound(c);
     const {count} = await db.job.updateMany({
       where: {id, status: 'pending_review', updatedAt: new Date(seen)},
-      // Nothing waits for review any more: the rejection answered it.
-      data: {status: 'rejected', rejectionReason: reason, needsReview: false, reviewSince: null},
+      // Nothing waits for review any more: the rejection answered it. `reviewSince` is KEPT: a job
+      // with paid days left keeps its clock stopped while the employer fixes it and sends it again
+      // (BIZ-01); approval then gives those days back.
+      data: {status: 'rejected', rejectionReason: reason, needsReview: false},
     });
     if (count === 0) {
       if (job.status !== 'pending_review') return c.json(problem('not_in_review', 'This job is no longer waiting for review.'), 409);
@@ -341,7 +345,8 @@ export const manageModerationRoutes = new Hono()
           boardName: settings.name,
           jobTitle: job.title,
           rejectionReason: reason,
-          refundMessage: '',
+          // BIZ-01: a paid job is fixed and sent again, not lost.
+          refundMessage: order ? 'Edit the job in your dashboard to fix it, and it goes back for review. What you paid for is kept until then.' : '',
           // A site path: sendBoardEmail makes it absolute, and on a single-company board (no
           // employer area) sends it to the home page instead.
           dashboardUrl: '/dashboard/employer/jobs',
@@ -352,7 +357,9 @@ export const manageModerationRoutes = new Hono()
     const body: ModerationResult = {
       status: 'rejected',
       message: `${job.title} was rejected.`,
-      refundNote: paid ? `This job was paid for (${paid}). Refund this order in the platform dashboard if a refund is due.` : null,
+      refundNote: paid
+        ? `This job was paid for (${paid}). The employer can fix it and send it again. If they won't, refund the order in the platform dashboard: until then it is listed under "Refunds to make" when the job was never live.`
+        : null,
     };
     return c.json(body);
   });

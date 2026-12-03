@@ -9,6 +9,7 @@ import {inRequestScope} from '../../src/platform/request-scope';
 import {app} from '../../src/server/app';
 import {cachedBoardSettings, forgetBoardSettings} from '../../src/server/board/brand';
 import {flagForRefund} from '../../src/server/board/employer-settle';
+import {runExpiry} from '../../src/server/board/tasks';
 import {paymentHooks} from '../../src/server/payments-hooks';
 import {env} from './support/cloudflare-workers';
 import {Browser, configureEnv, DATABASE_URL, db, ownerSignedIn, resetDatabase, signedIn, userId} from './support/harness';
@@ -454,5 +455,134 @@ describe.skipIf(!DATABASE_URL)('board payments: the paid listing path (integrati
     await deliver('payment.refunded', refundOf('pcs_duplicate000002', 9900));
     expect((await owner.get('/site-api/manage/overview/refunds')).json).toEqual({items: [], more: false});
     expect(((await emp.get('/site-api/employer/orders')).json.items as {id: number; refundPending: boolean}[]).find(r => r.id === dup.id)?.refundPending).toBe(false);
+  });
+  // ---- Second audit: BIZ-01, BIZ-02, BIZ-08, CODE-01, CODE-02, DATA-13 ----
+  async function reject(jobId: number, reason = 'Please add the salary range.') {
+    const {updatedAt} = await db.job.findUniqueOrThrow({where: {id: jobId}, select: {updatedAt: true}});
+    const res = await owner.post(`/site-api/manage/moderation/${jobId}/reject`, {reason, seen: updatedAt.toISOString()});
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    return res.json;
+  }
+  const refundsList = async () => ((await owner.get('/site-api/manage/overview/refunds')).json.items as {orderId: number}[]).map(i => i.orderId);
+  const pending = async (orderId: number) =>
+    ((await emp.get('/site-api/employer/orders')).json.items as {id: number; refundPending: boolean}[]).find(r => r.id === orderId)?.refundPending;
+  const edit = (jobId: number, title = 'Backend Engineer (salary added)') => emp.request('PUT', `/site-api/employer/jobs/${jobId}`, {job: jobValues({title})});
+
+  it('(14) BIZ-01: a rejected edit of a live paid job keeps its paid days: the employer fixes it, approval gives them back', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    const left = (await jobOf(jobId)).expiresAt!.getTime() - Date.now();
+    await moderation('all');
+    expect((await edit(jobId, 'Backend Engineer (edited)')).status).toBe(200);
+    await reject(jobId);
+    expect(await jobOf(jobId)).toMatchObject({status: 'rejected'});
+    // Rejected for 20 days before the fix: the clock stays stopped.
+    await waited(jobId, 20);
+    const detail = await emp.get(`/site-api/employer/jobs/${jobId}`);
+    expect((detail.json.job as {actions: {edit: boolean}}).actions.edit).toBe(true);
+    const fixed = await edit(jobId);
+    expect(fixed.status, JSON.stringify(fixed.json)).toBe(200);
+    expect(fixed.json.reReview).toBe(true);
+    expect(await jobOf(jobId)).toMatchObject({status: 'pending_review', needsReview: true});
+    // It was live once: not a refund to make.
+    expect(await refundsList()).not.toContain(orderId);
+    const before = Date.now();
+    expect((await approve(jobId)).status).toBe('published');
+    const end = (await jobOf(jobId)).expiresAt!.getTime();
+    expect(end).toBeGreaterThanOrEqual(before + left - 5000);
+    expect(end).toBeLessThanOrEqual(Date.now() + left + 5000);
+    // BIZ-08: the new end date gets its own "expires soon" reminder.
+    expect((await jobOf(jobId)).expiryReminderSentAt).toBeNull();
+  });
+
+  it('(14b) BIZ-01/BIZ-02: a rejected new paid post is a refund to make until it is fixed and approved', async () => {
+    await moderation('all');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    const answer = await reject(jobId);
+    expect(answer.refundNote).toContain('fix it');
+    expect(await refundsList()).toContain(orderId);
+    expect(await pending(orderId)).toBe(true);
+    expect((await edit(jobId)).status).toBe(200);
+    expect((await approve(jobId)).status).toBe('published');
+    expect(await refundsList()).not.toContain(orderId);
+    expect(await pending(orderId)).toBe(false);
+  });
+
+  it('(14c) BIZ-01: a rejected job whose payment was refunded can no longer be sent again', async () => {
+    await moderation('all');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    await reject(jobId);
+    expect((await deliver('payment.refunded', refundOf(checkoutId, 9900))).status).toBe(200);
+    expect((await edit(jobId)).status).toBe(409);
+    expect(await jobOf(jobId)).toMatchObject({status: 'rejected'});
+    expect(await refundsList()).not.toContain(orderId);
+  });
+
+  it('(15) BIZ-02: a paid job closed by its employer while in review, never live, is a refund to make', async () => {
+    await moderation('all');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    expect((await emp.post(`/site-api/employer/jobs/${jobId}/close`, {})).status).toBe(200);
+    expect(await refundsList()).toContain(orderId);
+    expect(await pending(orderId)).toBe(true);
+    await deliver('payment.refunded', refundOf(checkoutId, 9900));
+    expect(await refundsList()).not.toContain(orderId);
+  });
+
+  it('(16) CODE-01: refunding a featured renewal takes back its featuring, tier and duration', async () => {
+    const feat = await owner.post('/site-api/manage/tiers', {name: 'Featured', priceKey: 'listing-60', durationDays: 60, includesFeatured: true, isActive: true});
+    expect(feat.status, JSON.stringify(feat.json)).toBe(201);
+    const featured = (feat.json.tier as {id: number}).id;
+    await moderation('auto');
+    const {jobId, checkoutId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    const before = await db.job.findUniqueOrThrow({where: {id: jobId}, select: {isFeatured: true, tierId: true, durationDays: true, listingFeatured: true, expiresAt: true}});
+    expect(before).toMatchObject({isFeatured: false, tierId: standard, durationDays: 30});
+    const renewId = await renewPaid(jobId, featured);
+    expect(await db.job.findUniqueOrThrow({where: {id: jobId}, select: {isFeatured: true, tierId: true}})).toMatchObject({isFeatured: true, tierId: featured});
+    await deliver('payment.refunded', refundOf(renewId));
+    expect(await db.job.findUniqueOrThrow({where: {id: jobId}, select: {status: true, isFeatured: true, tierId: true, durationDays: true, listingFeatured: true, expiresAt: true}})).toEqual({
+      status: 'published', isFeatured: false, tierId: standard, durationDays: 30, listingFeatured: false, expiresAt: before.expiresAt,
+    });
+  });
+
+  it('(17) DATA-13: refunding the first post after a paid renewal keeps the renewal\'s days live', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    const renewId = await renewPaid(jobId);
+    const end = (await jobOf(jobId)).expiresAt!.getTime();
+    await deliver('payment.refunded', refundOf(checkoutId, 9900));
+    const job = await jobOf(jobId);
+    expect(job.status).toBe('published');
+    expect(job.expiresAt!.getTime()).toBe(end - 30 * DAY);
+    expect(job.tierId).toBe(long);
+    // And the renewal's own refund then takes it down.
+    await deliver('payment.refunded', refundOf(renewId));
+    expect((await jobOf(jobId)).status).toBe('closed');
+  });
+
+  it('(18) CODE-02: a review longer than the featured days does not lose the paid featuring', async () => {
+    const feat = await owner.post('/site-api/manage/tiers', {name: 'Featured', priceKey: 'listing-30', durationDays: 30, includesFeatured: true, isActive: true});
+    const featured = (feat.json.tier as {id: number}).id;
+    await moderation('auto');
+    const {jobId, checkoutId} = await postPaid(emp, {tierId: featured});
+    await deliver('checkout.paid', pay(checkoutId));
+    expect(await db.job.findUniqueOrThrow({where: {id: jobId}, select: {isFeatured: true}})).toEqual({isFeatured: true});
+    await moderation('all');
+    expect((await edit(jobId)).status).toBe(200);
+    // 35 days in review: past the 30 featured days as the old clock counted them.
+    const job = await db.job.findUniqueOrThrow({where: {id: jobId}, select: {reviewSince: true, expiresAt: true, featuredUntil: true, publishedAt: true}});
+    const back = (d: Date | null) => (d ? new Date(d.getTime() - 35 * DAY) : d);
+    await db.job.update({where: {id: jobId}, data: {reviewSince: back(job.reviewSince), expiresAt: back(job.expiresAt), featuredUntil: back(job.featuredUntil), publishedAt: back(job.publishedAt)}});
+    await runExpiry(db, 'https://shop.example.test/site-api/_platform/jobs', new Date());
+    expect(await db.job.findUniqueOrThrow({where: {id: jobId}, select: {isFeatured: true}})).toEqual({isFeatured: true});
+    await approve(jobId);
+    const after = await db.job.findUniqueOrThrow({where: {id: jobId}, select: {isFeatured: true, featuredUntil: true}});
+    expect(after.isFeatured).toBe(true);
+    expect(after.featuredUntil!.getTime()).toBeGreaterThan(Date.now() + 25 * DAY);
   });
 });

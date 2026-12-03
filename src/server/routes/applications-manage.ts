@@ -261,6 +261,8 @@ export const applicantRoutes = new Hono<Env>()
           template,
           to,
           vars: {boardName: settings.name, jobTitle: job.title, companyName: job.company.name},
+          accountId: found.applicantUserId,
+          applicationId: found.id,
         });
       });
     }

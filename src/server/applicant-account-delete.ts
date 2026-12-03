@@ -8,6 +8,7 @@ import {verifyAccessToken} from '../platform/auth/jwt';
 import {eraseApplicantProfile} from './board/applicant-profile';
 import {refreshActiveJobCount} from './board/employer';
 import {forgetPublicLists} from './board/public-cache';
+import {getBoardSettings} from './board/settings';
 import {addressesOf, deleteFiles, eraseApplications} from './board/privacy-erase';
 
 /**
@@ -18,9 +19,12 @@ import {addressesOf, deleteFiles, eraseApplications} from './board/privacy-erase
  *     every address they used here, then the profile (phone, birth date, address, photo, CV);
  *   - a company (BIZ-03): its live, in-review and unpaid jobs are closed (never an ad that refuses
  *     every applicant), and the company passes to the board, so its applicants stay with someone
- *     who can answer them (the admin's Applicants list).
- * The files are handed to the nightly purge in the same transaction, and a profile this hook misses
- * (the account is gone, the profile is not) is swept there too (`sweepOrphanProfiles`).
+ *     who can answer them (the admin's Applicants list); its public page goes (PRIV-06).
+ * The files are handed to the nightly purge in the same transaction, and applications or a profile
+ * this hook misses (the account is gone, they are not) are swept there too (`sweepOrphanApplications`,
+ * `sweepOrphanProfiles`). An application sent at the same moment as the delete never outlives it
+ * (DATA-10): the apply statement needs the account row and holds it until it is stored, so it is
+ * stored before the account goes (and erased below) or not at all.
  */
 export const eraseOnAccountDelete = createMiddleware(async (c, next) => {
   // Who is asking, read BEFORE the kit clears the session.
@@ -61,21 +65,29 @@ export const eraseOnAccountDelete = createMiddleware(async (c, next) => {
   await step('company jobs', () => releaseCompanies(db, userId));
 });
 
-/** The companies of a deleted account: their running jobs closed, the companies handed to the board. */
+/**
+ * The companies of a deleted account: their running jobs closed, the companies handed to the board
+ * and taken off the public board (PRIV-06: the page shows a person's business name, logo, about and
+ * links; staff who take a company over unblock it in Companies). Never the board's own company.
+ */
 async function releaseCompanies(db: PrismaClient, userId: number): Promise<void> {
-  const companies = await db.company.findMany({where: {ownerUserId: userId}, select: {id: true}, take: 20});
+  const [companies, settings] = await Promise.all([
+    db.company.findMany({where: {ownerUserId: userId}, select: {id: true}, take: 20}),
+    getBoardSettings(db),
+  ]);
   if (!companies.length) return;
   const ids = companies.map(co => co.id);
-  const closed = await db.$transaction(async tx => {
-    const {count} = await tx.job.updateMany({
+  const hide = ids.filter(id => id !== settings.ownerCompanyId);
+  await db.$transaction(async tx => {
+    await tx.job.updateMany({
       where: {companyId: {in: ids}, status: {in: ['published', 'pending_review', 'pending_payment', 'draft']}},
       data: {status: 'closed', reviewSince: null},
     });
     // Their open checkouts will not be fulfilled: a late payment of one is flagged for a refund.
     await tx.listingOrder.updateMany({where: {companyId: {in: ids}, status: 'pending'}, data: {status: 'failed'}});
-    await tx.company.updateMany({where: {id: {in: ids}, ownerUserId: userId}, data: {ownerUserId: null}});
-    return count;
+    if (hide.length) await tx.company.updateMany({where: {id: {in: hide}, ownerUserId: userId}, data: {isBlocked: true}});
+    await tx.company.updateMany({where: {id: {in: ids}, ownerUserId: userId}, data: {ownerUserId: null, ownerSuspended: false}});
   });
   for (const id of ids) await refreshActiveJobCount(db, id);
-  if (closed) await forgetPublicLists();
+  await forgetPublicLists();
 }
