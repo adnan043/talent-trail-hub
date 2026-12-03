@@ -1,13 +1,13 @@
 import type {PrismaClient} from '../../generated/prisma/client';
 import {type BoardSettings, getBoardSettings} from './settings';
+import {freshPeriod} from './listing-clock';
 
 /**
  * A job's way onto the board, shared by every area: the employer's paid / free post
  * (payments hook, workstream C), the admin's approve and free admin posts (D), renewals.
- * One place, so expiry and featured dates are computed the same way everywhere.
+ * One place, so expiry and featured dates are computed the same way everywhere (the date maths
+ * itself: listing-clock.ts).
  */
-
-const DAY_MS = 86_400_000;
 
 /**
  * Where a submitted employer job goes: straight live (`auto` mode, or a company the moderators
@@ -47,7 +47,8 @@ export async function publishJob(
   });
   if (!job) return false;
   const keep = options.keepDates && job.publishedAt && job.expiresAt && job.expiresAt > now;
-  const expiresAt = keep ? job.expiresAt! : new Date(now.getTime() + job.durationDays * DAY_MS);
+  const fresh = freshPeriod(job.durationDays, job.listingFeatured, now);
+  const expiresAt = keep ? job.expiresAt! : fresh.expiresAt;
   const {count} = await db.job.updateMany({
     where: {id: jobId, status: {in: options.from}},
     data: {
@@ -59,7 +60,7 @@ export async function publishJob(
       ...(options.needsReview !== undefined ? {needsReview: options.needsReview} : {}),
       // A new listing period gets its own expiry reminder.
       ...(keep ? {} : {expiryReminderSentAt: null}),
-      ...(job.listingFeatured && !keep ? {isFeatured: true, featuredUntil: expiresAt} : {}),
+      ...(fresh.featuredUntil && !keep ? {isFeatured: true, featuredUntil: fresh.featuredUntil} : {}),
     },
   });
   return count === 1;

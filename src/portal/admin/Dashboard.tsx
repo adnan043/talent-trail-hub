@@ -4,7 +4,7 @@ import {useLayoutEffect, useRef, useState} from 'react';
 
 import type {ActivityRange, ManageActivity} from '../../lib/types-manage';
 import {useMe} from '../shared';
-import {buttonClass, Card, DataTable, EmptyState, ErrorNote, Icon, initials, LoadingBlock, Menu, PageHeader, SegmentedControl, Stat, type Column} from '../ui';
+import {buttonClass, Card, DataTable, EmptyState, ErrorNote, Icon, initials, LoadingBlock, LoadMore, Menu, PageHeader, SegmentedControl, Stat, type Column} from '../ui';
 import {bounded, money} from './format';
 import {activityQuery, moderationQuery, overviewQuery, refundsQuery} from './queries';
 
@@ -350,18 +350,18 @@ const daysSince = (iso: string) => Math.max(0, Math.floor((Date.now() - new Date
 /**
  * OPS-03: paid orders that never gave what was bought (a second payment for one listing, a late
  * payment, a renewal past the limit…). Shown only while there are some; each leaves the list when
- * its refund comes back from the platform.
+ * its refund comes back from the platform. The longest-waiting first, 10 at a time (API-17).
  */
 function RefundsCard() {
-  const refunds = useQuery(refundsQuery);
-  const items = refunds.data?.items ?? [];
-  if (refunds.error) return <ErrorNote error={refunds.error} />;
+  const refunds = useInfiniteQuery(refundsQuery);
+  const items = refunds.data?.pages.flatMap(p => p.items) ?? [];
+  if (refunds.error && !items.length) return <ErrorNote error={refunds.error} />;
   if (!items.length) return null;
   return (
     <Card
       title="Refunds to make"
-      description="These orders were paid but could not be used. Refund each one in the platform dashboard; it leaves this list once refunded."
-      actions={<span className="vd-count">{`${items.length}${refunds.data?.more ? '+' : ''}`}</span>}>
+      description="These orders were paid but could not be used, the longest-waiting first. Refund each one in the platform dashboard; it leaves this list once refunded."
+      actions={<span className="vd-count">{`${items.length}${refunds.hasNextPage ? '+' : ''}`}</span>}>
       <ul className="vd-list">
         {items.map(item => (
           <li key={item.orderId}>
@@ -380,6 +380,8 @@ function RefundsCard() {
           </li>
         ))}
       </ul>
+      {refunds.error ? <ErrorNote error={refunds.error} /> : null}
+      <LoadMore query={refunds} />
     </Card>
   );
 }

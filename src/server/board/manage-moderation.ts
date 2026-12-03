@@ -9,6 +9,7 @@ import {problem, requireAuth, requirePermission, withDb, withViewer} from '../..
 import {PERMISSIONS} from '../permissions';
 import {sendBoardEmail} from './email';
 import {publishJob} from './lifecycle';
+import {endIfApproved, resumeAfterReview} from './listing-clock';
 import {actorOf, asObject, effectiveStatus, employerEmail, idParam, invalid, notFound, refreshActiveJobCount, str} from './manage-shared';
 import {after} from './after';
 import {cachedBoardSettings} from './brand';
@@ -47,16 +48,9 @@ type ItemRow = Prisma.JobGetPayload<{select: typeof itemSelect}>;
 type Dates = {publishedAt: Date | null; expiresAt: Date | null; reviewSince: Date | null};
 
 /**
- * The listing's end if it were approved NOW (BIZ-01). A job that went into review with its dates
- * set (an edit of a live job, a renewal, the admin's extend) had its clock stopped at `reviewSince`:
- * the days it had left then are given back from now, so a slow review never eats paid days.
+ * Approving NOW keeps the listing's dates (BIZ-01): it was live once and still has days left, those
+ * on its clock stopped at `reviewSince` counted from now (`endIfApproved`, listing-clock.ts).
  */
-const endIfApproved = (job: Dates, now: Date): Date | null => {
-  if (!job.expiresAt) return null;
-  if (!job.reviewSince || job.expiresAt <= job.reviewSince) return job.expiresAt;
-  return new Date(now.getTime() + (job.expiresAt.getTime() - job.reviewSince.getTime()));
-};
-
 const keepsDates = (job: Dates, now: Date) => {
   const end = endIfApproved(job, now);
   return job.publishedAt !== null && end !== null && end > now;
@@ -246,14 +240,9 @@ export const manageModerationRoutes = new Hono()
       }
       // The clock stopped for the review: the days left then run from now, featuring with them.
       if (keep && job.reviewSince) {
-        const end = endIfApproved(job, now)!;
-        const paused = now.getTime() - job.reviewSince.getTime();
-        const featuredUntil =
-          job.featuredUntil && job.featuredUntil > job.reviewSince
-            ? new Date(Math.min(job.featuredUntil.getTime() + paused, end.getTime()))
-            : job.featuredUntil;
+        const {expiresAt, featuredUntil} = resumeAfterReview({expiresAt: job.expiresAt!, reviewSince: job.reviewSince, featuredUntil: job.featuredUntil}, now);
         // A new end date: the "expires soon" reminder is due again for it (BIZ-08).
-        await tx.job.update({where: {id}, data: {expiresAt: end, featuredUntil, expiryReminderSentAt: null}, select: {id: true}});
+        await tx.job.update({where: {id}, data: {expiresAt, featuredUntil, expiryReminderSentAt: null}, select: {id: true}});
       }
       const done = await publishJob(tx as unknown as PrismaClient, id, {from: ['pending_review'], keepDates: keep, now});
       // What the moderator saw is now approved: no changes wait for review.

@@ -96,6 +96,52 @@ describe.skipIf(!DATABASE_URL)('board emails + slugs (integration, real Postgres
     ]);
   });
 
+  it('OPS-07: a send that timed out is retried with the same idempotency key, so the mail service sends it once', async () => {
+    env.RESEND_API_KEY = 're_test_key';
+    const timeout = Object.assign(new Error('timed out'), {name: 'TimeoutError'});
+    const spy = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(timeout)
+      .mockResolvedValueOnce(new Response(JSON.stringify({id: 'em_5'}), {status: 200}));
+    await sendBoardEmail(db, REQ, {template: 'application-rejected', to: 'slow@example.com', vars: {jobTitle: 'Dev'}});
+    expect((await retryState())[0]).toMatchObject({status: 'failed', attempts: 1});
+    expect((await retryBoardEmails(db, REQ, later(11))).summary.emailsResent).toBe(1);
+    expect(spy).toHaveBeenCalledTimes(2);
+    const keys = spy.mock.calls.map(([, init]) => new Headers(init!.headers).get('idempotency-key'));
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys[1]).toBe(keys[0]);
+    // Each email has its own key.
+    spy.mockResolvedValueOnce(new Response(JSON.stringify({id: 'em_6'}), {status: 200}));
+    await sendBoardEmail(db, REQ, {template: 'application-rejected', to: 'other@example.com', vars: {jobTitle: 'Dev'}});
+    expect(new Headers(spy.mock.calls[2]![1]!.headers).get('idempotency-key')).not.toBe(keys[0]);
+  });
+
+  it('OPS-07: retries honour the daily cap on candidate emails to one inbox', async () => {
+    // No mail service yet: all wait for a retry, none counted.
+    for (let i = 0; i < CANDIDATE_DAILY + 1; i++) {
+      await sendBoardEmail(db, REQ, {template: 'application-rejected', to: `cap+${i}@example.com`, vars: {jobTitle: `Job ${i}`}});
+    }
+    env.RESEND_API_KEY = 're_test_key';
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({id: 'em_cap'}), {status: 200}));
+    const run = await retryBoardEmails(db, REQ, later(11));
+    expect(run.summary).toEqual({emailsResent: CANDIDATE_DAILY, emailsStillFailing: 0, emailsGivenUp: 1});
+    expect(spy).toHaveBeenCalledTimes(CANDIDATE_DAILY);
+    const capped = await db.emailLog.findMany({where: {status: 'skipped'}, select: {error: true, retryAt: true}});
+    expect(capped).toHaveLength(1);
+    expect(capped[0]!.retryAt).toBeNull();
+    expect(capped[0]!.error).toContain('candidate emails today');
+  });
+
+  it('OPS-06: a queued email is due for the retry run at once, and sent by it', async () => {
+    await db.user.create({data: {email: 'queued@example.com', passwordHash: 'x', name: 'Emp'}});
+    env.RESEND_API_KEY = 're_test_key';
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({id: 'em_q'}), {status: 200}));
+    await sendBoardEmail(db, REQ, {template: 'job-expired', to: 'queued@example.com', vars: {jobTitle: 'X'}, queue: true});
+    expect(spy).not.toHaveBeenCalled();
+    expect((await retryState())[0]).toMatchObject({status: 'skipped', attempts: 1});
+    expect((await retryBoardEmails(db, REQ, later(1))).summary.emailsResent).toBe(1);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
   it('logs skipped without a mail service, and calls nothing', async () => {
     const spy = vi.spyOn(globalThis, 'fetch');
     await sendBoardEmail(db, REQ, {template: 'job-approved', to: 'Emp@example.com', vars: {jobTitle: 'Designer'}});

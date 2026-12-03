@@ -49,6 +49,11 @@ export interface BoardEmail {
   accountId?: number | null;
   /** The application a `new-applicant` email is about: its waiting retry is dropped when that application is erased (PRIV-02). */
   applicationId?: number | null;
+  /**
+   * OPS-06: not sent now but logged as waiting, due at once, for the email retry run (a scheduled
+   * task out of time hands its remaining emails over instead of dropping them).
+   */
+  queue?: boolean;
 }
 
 /**
@@ -57,6 +62,10 @@ export interface BoardEmail {
  */
 export const ACCOUNT_KEY = '_accountId';
 export const APPLICATION_KEY = '_applicationId';
+/** OPS-07: the email's idempotency key, the same on every try, so the mail service sends it once. */
+export const SEND_KEY = '_sendKey';
+/** OPS-07: this email already counted against its inbox's daily candidate cap (a retry doesn't count it again). */
+export const COUNTED_KEY = '_counted';
 
 const RESEND_URL = 'https://api.resend.com/emails';
 const DEFAULT_FROM = 'onboarding@resend.dev';
@@ -82,13 +91,17 @@ export function senderOf(): string | null {
 /** A mail service's error text may quote addresses: never log or store them. */
 const redact = (text: string) => text.replace(/[^\s@<>"']+@[^\s@<>"']+/g, '[email]');
 
-async function deliver(apiKey: string, to: string, message: {subject: string; text: string; html: string}): Promise<Outcome> {
+/**
+ * `sendKey`: Resend's `Idempotency-Key` (kept 24 h, longer than the ~10 h of retries): a try that timed
+ * out after the service accepted it is not sent a second time by the retry (OPS-07).
+ */
+async function deliver(apiKey: string, to: string, message: {subject: string; text: string; html: string}, sendKey: string): Promise<Outcome> {
   const from = senderOf() ?? DEFAULT_FROM;
   let res: Response;
   try {
     res = await fetch(RESEND_URL, {
       method: 'POST',
-      headers: {authorization: `Bearer ${apiKey}`, 'content-type': 'application/json'},
+      headers: {authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'idempotency-key': sendKey},
       body: JSON.stringify({from, to: [to], subject: message.subject, text: message.text, html: message.html}),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -100,7 +113,8 @@ async function deliver(apiKey: string, to: string, message: {subject: string; te
   if (res.ok && typeof answer?.id === 'string') return {status: 'sent', error: null};
   const why = typeof answer?.message === 'string' ? `: ${redact(answer.message.replace(/\s+/g, ' ')).slice(0, 200)}` : '';
   // Busy or down: worth another try. Any other refusal (a bad key, an unverified domain) is not.
-  return {status: 'failed', error: `The mail service answered ${res.status}${why}`, retry: res.status === 429 || res.status >= 500};
+  // 409: the same key's first try is still being handled: the next try gets its answer.
+  return {status: 'failed', error: `The mail service answered ${res.status}${why}`, retry: res.status === 409 || res.status === 429 || res.status >= 500};
 }
 
 /**
@@ -173,6 +187,8 @@ export async function sendBoardEmail(
   let outcome: Outcome;
   // The template's final values (links absolute), kept on the log row while a retry waits.
   let vars: Record<string, string> | null = null;
+  // Due at once when queued (OPS-06); otherwise after the first retry delay.
+  let retryInMinutes = RETRY_MINUTES[0]!;
   try {
     const template = TEMPLATES[email.template];
     if (!template) outcome = {status: 'failed', error: 'Unknown email template.'};
@@ -190,14 +206,21 @@ export async function sendBoardEmail(
         ...absoluteLinks({...links, boardName}, new URL(requestUrl).origin),
         ...(email.accountId ? {[ACCOUNT_KEY]: String(email.accountId)} : {}),
         ...(email.applicationId ? {[APPLICATION_KEY]: String(email.applicationId)} : {}),
+        [SEND_KEY]: crypto.randomUUID(),
       };
       const apiKey = config.ownerSecret('RESEND_API_KEY');
       // No key yet: tried again once the owner adds it (within the retry window).
       if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.', retry: true};
-      else if (await overCandidateLimit(db, email.template, to)) {
+      else if (email.queue) {
+        // The retry run sends it, and checks the daily cap then.
+        outcome = {status: 'skipped', error: 'Queued: the email retry run sends it.', retry: true};
+        retryInMinutes = 0;
+      } else if (await overCandidateLimit(db, email.template, to)) {
         outcome = {status: 'skipped', error: `This address already got ${CANDIDATE_DAILY} candidate emails today.`};
       } else {
-        outcome = await deliver(apiKey, to, renderEmail(template, vars));
+        // Counted against the inbox's cap now: a retry of this email doesn't count it again.
+        vars[COUNTED_KEY] = '1';
+        outcome = await deliver(apiKey, to, renderEmail(template, vars), vars[SEND_KEY]!);
       }
     }
   } catch (err) {
@@ -212,7 +235,7 @@ export async function sendBoardEmail(
         to,
         status: outcome.status,
         error: outcome.error?.slice(0, 500) ?? null,
-        ...(retry ? {vars: vars!, retryAt: new Date(Date.now() + RETRY_MINUTES[0]! * MINUTE_MS)} : {}),
+        ...(retry ? {vars: vars!, retryAt: new Date(Date.now() + retryInMinutes * MINUTE_MS)} : {}),
       },
       select: {id: true},
     });
@@ -252,64 +275,92 @@ async function recipientsGone(db: PrismaClient, rows: DueRow[]): Promise<Set<big
   return gone;
 }
 
+/** OPS-07: retries sent at once (each may wait up to the mail service's 8 s timeout). */
+const RETRIES_AT_ONCE = 5;
+const RETRY_BATCH = 20;
+const RETRY_BUDGET_MS = 40_000;
+
 /**
  * OPS-02: the board emails waiting for another try (`retry_at` due), each claimed with a conditional
  * update so two runs never send one twice. Run every 10 minutes by `board-email-retry`
  * (background.json). A send that works clears the kept values; one that keeps failing is given up
  * after MAX_ATTEMPTS tries, its values cleared too (nothing personal is kept for retries after that).
+ * OPS-07: every try of one email carries the same idempotency key; a candidate email not yet counted
+ * against its inbox's daily cap is counted (and held back over it) as a direct send is; a few are
+ * sent at once, and no row is started after the time budget.
  */
 export async function retryBoardEmails(db: PrismaClient, _siteUrl: string, now = new Date()): Promise<{summary: Record<string, number>}> {
-  const deadline = Date.now() + 40_000;
+  const deadline = Date.now() + RETRY_BUDGET_MS;
   const summary = {emailsResent: 0, emailsStillFailing: 0, emailsGivenUp: 0};
+  const retryOne = async (row: DueRow & {attempts: number; retryAt: Date | null}, gone: Set<bigint>) => {
+    if (Date.now() >= deadline) return;
+    // Claimed: a lease, so a run cut short leaves it for a later one instead of losing it.
+    const {count} = await db.emailLog.updateMany({where: {id: row.id, retryAt: row.retryAt}, data: {retryAt: new Date(Date.now() + 5 * MINUTE_MS)}});
+    if (!count) return;
+    const template = TEMPLATES[row.templateKey as BoardEmailTemplate];
+    const vars = row.vars && typeof row.vars === 'object' && !Array.isArray(row.vars) ? {...(row.vars as Record<string, string>)} : null;
+    let outcome: Outcome;
+    if (!template || !vars) outcome = {status: 'failed', error: 'This email can no longer be sent.'};
+    // The account it was for is gone: that person is never emailed again (as the direct sends).
+    else if (gone.has(row.id)) outcome = {status: 'skipped', error: 'Not sent: the account it was for is deleted.'};
+    else if (isUndeliverable(row.to)) outcome = {status: 'skipped', error: 'Not sent: this address never gets mail.'};
+    else {
+      const apiKey = config.ownerSecret('RESEND_API_KEY');
+      if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.', retry: true};
+      else {
+        try {
+          if (vars[COUNTED_KEY] !== '1' && (await overCandidateLimit(db, row.templateKey, row.to))) {
+            outcome = {status: 'skipped', error: `This address already got ${CANDIDATE_DAILY} candidate emails today.`};
+          } else {
+            vars[COUNTED_KEY] = '1';
+            // A row from before keys were kept: one key per log row, the same on its later tries.
+            vars[SEND_KEY] ||= `board-email-${row.id}`;
+            outcome = await deliver(apiKey, row.to, renderEmail(template, vars), vars[SEND_KEY]!);
+          }
+        } catch (err) {
+          outcome = {status: 'failed', error: `Could not send: ${redact(String((err as Error)?.message ?? err)).slice(0, 200)}`};
+        }
+      }
+    }
+    const attempts = row.attempts + 1;
+    const again = outcome.status !== 'sent' && outcome.retry && attempts < MAX_ATTEMPTS;
+    if (outcome.status === 'sent') summary.emailsResent++;
+    else if (again) summary.emailsStillFailing++;
+    else summary.emailsGivenUp++;
+    const error = outcome.status === 'sent' ? null : again ? outcome.error : `${outcome.error ?? 'Not sent.'} No more tries (${attempts}).`;
+    await db.emailLog.update({
+      where: {id: row.id},
+      data: {
+        status: outcome.status,
+        error: error?.slice(0, 500) ?? null,
+        attempts,
+        retryAt: again ? new Date(Date.now() + RETRY_MINUTES[attempts - 1]! * MINUTE_MS) : null,
+        // Kept with the key and the cap mark while another try waits; cleared once done.
+        vars: again && vars ? vars : Prisma.DbNull,
+      },
+      select: {id: true},
+    });
+  };
   for (let batch = 0; batch < 20 && Date.now() < deadline; batch++) {
     const due = await db.emailLog.findMany({
       where: {retryAt: {lte: now}},
       select: {id: true, templateKey: true, to: true, vars: true, attempts: true, retryAt: true},
       orderBy: [{retryAt: 'asc'}, {id: 'asc'}],
-      take: 20,
+      take: RETRY_BATCH,
     });
+    if (!due.length) break;
     const gone = await recipientsGone(db, due);
-    for (const row of due) {
-      if (Date.now() >= deadline) break;
-      // Claimed: a lease, so a run cut short leaves it for a later one instead of losing it.
-      const {count} = await db.emailLog.updateMany({where: {id: row.id, retryAt: row.retryAt}, data: {retryAt: new Date(Date.now() + 5 * MINUTE_MS)}});
-      if (!count) continue;
-      const template = TEMPLATES[row.templateKey as BoardEmailTemplate];
-      const vars = row.vars && typeof row.vars === 'object' && !Array.isArray(row.vars) ? (row.vars as Record<string, string>) : null;
-      let outcome: Outcome;
-      if (!template || !vars) outcome = {status: 'failed', error: 'This email can no longer be sent.'};
-      // The account it was for is gone: that person is never emailed again (as the direct sends).
-      else if (gone.has(row.id)) outcome = {status: 'skipped', error: 'Not sent: the account it was for is deleted.'};
-      else {
-        const apiKey = config.ownerSecret('RESEND_API_KEY');
-        if (!apiKey) outcome = {status: 'skipped', error: 'No mail service: add the RESEND_API_KEY secret.', retry: true};
-        else {
-          try {
-            outcome = await deliver(apiKey, row.to, renderEmail(template, vars));
-          } catch (err) {
-            outcome = {status: 'failed', error: `Could not send: ${redact(String((err as Error)?.message ?? err)).slice(0, 200)}`};
-          }
-        }
-      }
-      const attempts = row.attempts + 1;
-      const again = outcome.status !== 'sent' && outcome.retry && attempts < MAX_ATTEMPTS;
-      if (outcome.status === 'sent') summary.emailsResent++;
-      else if (again) summary.emailsStillFailing++;
-      else summary.emailsGivenUp++;
-      const error = outcome.status === 'sent' ? null : again ? outcome.error : `${outcome.error ?? 'Not sent.'} No more tries (${attempts}).`;
-      await db.emailLog.update({
-        where: {id: row.id},
-        data: {
-          status: outcome.status,
-          error: error?.slice(0, 500) ?? null,
-          attempts,
-          retryAt: again ? new Date(Date.now() + RETRY_MINUTES[attempts - 1]! * MINUTE_MS) : null,
-          ...(again ? {} : {vars: Prisma.DbNull}),
-        },
-        select: {id: true},
-      });
-    }
-    if (due.length < 20) break;
+    await eachLimited(due, RETRIES_AT_ONCE, row => retryOne(row, gone));
+    if (due.length < RETRY_BATCH) break;
   }
   return {summary};
+}
+
+/** Runs `work` on every item, at most `limit` at once. */
+async function eachLimited<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const lanes = Array.from({length: Math.min(limit, items.length)}, async () => {
+    while (next < items.length) await work(items[next++]!);
+  });
+  await Promise.all(lanes);
 }

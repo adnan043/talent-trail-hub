@@ -3,7 +3,8 @@ import {defineBackground, DontRetry} from '../platform/background';
 import {config} from '../platform/config';
 import {getDb} from '../platform/db';
 import {retryBoardEmails} from './board/email';
-import {runExpiry, runPurge, type TaskResult} from './board/tasks';
+import {auditWorthy, runExpiry, runPurge, type TaskResult} from './board/tasks';
+import {noteTaskFailure} from './owner-alerts';
 
 /**
  * This site's BACKGROUND JOBS: one handler per list (docs/agent/background-jobs.md).
@@ -31,8 +32,19 @@ function siteUrl(): string {
 async function runTask(action: string, task: typeof runExpiry): Promise<TaskResult> {
   const db = getDb();
   if (!db) throw new Error('The Site Database is off.'); // tried again later
-  const result = await task(db, siteUrl());
-  if (Object.values(result.summary).some(n => n > 0)) {
+  let result: TaskResult;
+  try {
+    result = await task(db, siteUrl());
+  } catch (err) {
+    // Recorded, and the owner is emailed when the task keeps failing (OPS-05); then rethrown so
+    // the platform tries the job again.
+    await noteTaskFailure(db, action, err);
+    throw err;
+  }
+  // Only runs that did real work (OPS-08): a run that only swept rate-limit rows or found emails
+  // still waiting is housekeeping, and would fill the activity log every hour. Old task rows are
+  // deleted by the purge (TASK_AUDIT_RETENTION_DAYS).
+  if (auditWorthy(result.summary)) {
     await audit(db, {actorUserId: null, action, target: ['task', action], meta: {...result.summary, source: 'schedule'}});
   }
   return result;

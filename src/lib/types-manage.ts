@@ -25,10 +25,14 @@ export interface ManageOverview {
   topJobs: {id: number; title: string; slug: string; company: string; views: number; applicants: number}[];
 }
 
-/** `GET /manage/overview/refunds`: paid orders the board owes back (newest first, at most 10). */
+/**
+ * `GET /manage/overview/refunds?after=`: paid orders the board owes back, the longest-waiting first,
+ * 10 a page. `nextAfter` (only when `more`) asks for the next page.
+ */
 export interface ManageRefunds {
   items: {orderId: number; number: string; kind: 'new' | 'renew'; company: string; jobTitle: string | null; amountCents: number; currency: string; flaggedAt: string}[];
   more: boolean;
+  nextAfter?: string;
 }
 
 export type ActivityRange = '7d' | '30d' | '90d' | '12m';

@@ -61,7 +61,7 @@ A job moves through these statuses:
 | Pending payment | Waiting for payment. |
 | In review | Waiting for an admin to approve it. |
 | Live (published) | Visible to everyone until it expires. |
-| Rejected | An admin declined it. You are emailed the reason. |
+| Rejected | An admin declined it. You are emailed the reason. Fix it with **Edit** and it goes back for review (a paid job keeps its payment; one whose payment was refunded cannot be sent back). |
 | Expired | The listing period ended. |
 | Closed | Closed by you or an admin. |
 
@@ -136,8 +136,10 @@ Items appear only if your role has the permission.
 2. Open a job to read it exactly as it will appear.
 3. **Approve** to publish it (the employer is emailed), or **Reject** with a reason (required, up to
    500 characters; the employer is emailed the reason).
-4. If you reject a job that was **paid**, refund the order in the platform dashboard. Refunds are not
-   done inside this app.
+4. A rejected job that was **paid** can be fixed by its employer and sent back for review; its
+   payment still stands. If it is not fixed (or its employer closes it), the order shows under
+   **Refunds to make** on the Overview: refund it in the platform dashboard (refunds are not done
+   inside this app), and the board marks it refunded.
 
 Both actions are recorded in **Activity**.
 
@@ -145,8 +147,8 @@ Both actions are recorded in **Activity**.
 **All jobs** can be filtered by status, category, featured and source, plus search.
 - **New job**: post a free job as admin (no payment, you can edit it later).
 - **Feature** a job to pin it, **Extend** its end date, **Close** it, or **Delete** it.
-- **You cannot edit the content of an employer's job.** If something is wrong, reject it with a reason
-  and the employer fixes it.
+- **You cannot edit the content of an employer's job.** If something is wrong, reject it with a reason:
+  the employer can edit it and send it back for review.
 - A job whose edits are still in review cannot be featured or extended until it is approved.
 - **Run expiry now** closes expired jobs immediately. This also runs automatically every hour.
 
@@ -175,15 +177,19 @@ price.
 
 ### 2.8 Candidate data (privacy)
 **Candidate data** looks up an email address and can delete that person's applications, resumes,
-job seeker profile (with its photo and CV) and email log rows. The account itself stays. Use it for erasure requests. **Run purge now** removes resumes older than 180 days; this also
-runs daily automatically.
+job seeker profile (with its photo and CV) and email log rows. The account itself stays. Use it for erasure requests. **Run purge now** removes resumes older than 180 days
+(the application stays), applications older than 730 days and email log rows older than 90 days. This
+also runs automatically every hour.
 
 ### 2.9 Email log
 Shows every board email (template, recipient, and `sent` / `failed` / `skipped`). Emails show as
 `skipped` until the owner adds the mail key (`RESEND_API_KEY`, with `EMAIL_FROM` as the sender).
+An email that failed for a reason that may pass (the mail service busy, no key yet) says "Trying
+again soon": it is sent again automatically every 10 minutes for a while.
 
 ### 2.10 Users, roles and activity (owner)
-- **Users**: invite, disable or change the roles of accounts.
+- **Users**: suspend, reactivate or change the roles of accounts. There are no invitations: a person
+  signs up on the site first, then you give them a role.
 - **Roles**: choose which permissions each role has. Give a person only what they need.
 - **Activity**: the audit log of who did what and when.
 
