@@ -114,3 +114,19 @@ export const ABOUT = {
 export function withName(text: string, name: string): string {
   return text.replaceAll('{name}', name);
 }
+
+/**
+ * Who runs the board, for the privacy policy and the terms (`/privacy/`, `/terms/`). EXAMPLE values
+ * (PRIV-01, audit 3): the owner puts their own before launch (docs/GO-LIVE.md). Keep `updated` as
+ * the date the policy or terms last changed (shown on both pages).
+ */
+export const LEGAL = {
+  /** The business (or person) responsible for the personal data: the "controller". */
+  business: 'Example Talent Ltd.',
+  address: 'House 1, Road 1, Example Area, Dhaka 1200, Bangladesh',
+  country: 'Bangladesh',
+  /** Where people write about their data or the terms. */
+  contactEmail: 'privacy@example.com',
+  /** ISO date of the last change to the privacy policy or the terms. */
+  updated: '2026-12-03',
+};

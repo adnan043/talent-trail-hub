@@ -501,7 +501,7 @@ describe.skipIf(!DATABASE_URL)('board payments: the paid listing path (integrati
     const {jobId, checkoutId, orderId} = await postPaid();
     await deliver('checkout.paid', pay(checkoutId));
     const answer = await reject(jobId);
-    expect(answer.refundNote).toContain('fix it');
+    expect(answer.refundNote).toContain('Refunds to make');
     expect(await refundsList()).toContain(orderId);
     expect(await pending(orderId)).toBe(true);
     expect((await edit(jobId)).status).toBe(200);
@@ -521,15 +521,13 @@ describe.skipIf(!DATABASE_URL)('board payments: the paid listing path (integrati
     expect(await refundsList()).not.toContain(orderId);
   });
 
-  it('(15) BIZ-02: a paid job closed by its employer while in review, never live, is a refund to make', async () => {
+  it('(15) refund rules: a paid job closed by its employer, even in review and never live, is not refunded', async () => {
     await moderation('all');
     const {jobId, checkoutId, orderId} = await postPaid();
     await deliver('checkout.paid', pay(checkoutId));
     expect((await emp.post(`/site-api/employer/jobs/${jobId}/close`, {})).status).toBe(200);
-    expect(await refundsList()).toContain(orderId);
-    expect(await pending(orderId)).toBe(true);
-    await deliver('payment.refunded', refundOf(checkoutId, 9900));
     expect(await refundsList()).not.toContain(orderId);
+    expect(await pending(orderId)).toBe(false);
   });
 
   it('(16) CODE-01: refunding a featured renewal takes back its featuring, tier and duration', async () => {
@@ -639,13 +637,51 @@ describe.skipIf(!DATABASE_URL)('board payments: the paid listing path (integrati
     expect(await pending(orderId)).toBe(true);
   });
 
-  it('(20b) BIZ-02: deleting a job that was live flags nothing (it was delivered)', async () => {
+  it('(20b) refund rules: deleting a live job with days left flags it; an expired one flags nothing', async () => {
+    await moderation('auto');
+    const live = await postPaid();
+    await deliver('checkout.paid', pay(live.checkoutId));
+    expect((await owner.request('DELETE', `/site-api/manage/jobs/${live.jobId}`)).status).toBe(200);
+    expect(await refundsList()).toEqual([live.orderId]);
+    const old = await postPaid();
+    await deliver('checkout.paid', pay(old.checkoutId));
+    await db.job.update({where: {id: old.jobId}, data: {status: 'expired', expiresAt: new Date(Date.now() - DAY)}});
+    expect((await owner.request('DELETE', `/site-api/manage/jobs/${old.jobId}`)).status).toBe(200);
+    expect(await refundsList()).toEqual([live.orderId]);
+  });
+
+  it('(22) refund rules: the admin closing a live job flags the orders whose days were still to run', async () => {
     await moderation('auto');
     const {jobId, checkoutId, orderId} = await postPaid();
     await deliver('checkout.paid', pay(checkoutId));
-    expect((await owner.request('DELETE', `/site-api/manage/jobs/${jobId}`)).status).toBe(200);
-    expect((await db.listingOrder.findUniqueOrThrow({where: {id: orderId}, select: {refundNeededAt: true}})).refundNeededAt).toBeNull();
+    const renewId = await renewPaid(jobId);
+    const renewal = await db.listingOrder.findUniqueOrThrow({where: {checkoutId: renewId}, select: {id: true}});
+    // 30 + 60 days bought, 40 used: the 50 left are all the renewal's.
+    await db.job.update({where: {id: jobId}, data: {expiresAt: new Date(Date.now() + 50 * DAY)}});
+    const res = await owner.post(`/site-api/manage/jobs/${jobId}/close`, {});
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json.refundsFlagged).toBe(1);
+    expect((await jobOf(jobId)).status).toBe('closed');
+    expect(await refundsList()).toEqual([renewal.id]);
+    expect(await pending(orderId)).toBe(false);
+  });
+
+  it('(22b) refund rules: the admin closing a paid job in review that never went live flags its order', async () => {
+    await moderation('all');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    expect((await owner.post(`/site-api/manage/jobs/${jobId}/close`, {})).status).toBe(200);
+    expect(await refundsList()).toEqual([orderId]);
+    expect(await pending(orderId)).toBe(true);
+  });
+
+  it('(22c) refund rules: the employer closing a live job flags nothing', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    expect((await emp.post(`/site-api/employer/jobs/${jobId}/close`, {})).status).toBe(200);
     expect(await refundsList()).toEqual([]);
+    expect(await pending(orderId)).toBe(false);
   });
 
   it('(21) DATA-01: a failed checkout paid late is paid, flagged, listed and shown as refund pending; the job stays unpaid', async () => {

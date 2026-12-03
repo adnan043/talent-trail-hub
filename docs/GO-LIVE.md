@@ -161,17 +161,21 @@ In the editor, type "publish". The platform then runs:
       employers, or choose "One company" and pick (or create) that company: the employer area,
       `/pricing/`, `/post-a-job/`, `/signup/` and `/companies/` are then gone (404).
 - [ ] Reject or refund test: refunds are made in the platform dashboard (Payments), not in the
-      board; a refunded order is marked refunded on the board. A paid job that is rejected can
-      be fixed by its employer and sent back for review (its payment still stands); a paid order
-      that cannot be delivered is listed under **Refunds to make** on the Overview.
+      board; a refunded order is marked refunded on the board. Refund rules (terms page): a paid
+      first post rejected before it went live is refunded (listed under **Refunds to make** until
+      its employer fixes it and it is approved); a job its employer closes is not; a job the admin
+      closes or deletes has its paid days left listed under **Refunds to make**.
+- [ ] **Privacy policy and terms** (`/privacy/`, `/terms/`): the business name, address, contact
+      email and "last updated" date are EXAMPLE values in `src/content/site.ts` (`LEGAL`). Put
+      your own before launch, and have the pages checked for your country.
 - [ ] `/sitemap.xml` and `/robots.txt` show the live address.
 - [ ] All good: connect the live payment gateway (section 2, step 3).
 
 ## 7. Where to look when something fails
 
 - **You get an email** (sent to your platform account, never to an address on the site) when a
-  paid listing needs a refund (at once when a payment cannot be used or the admin deletes a paid
-  job that never went live; 2 days after a paid job is rejected or closed before it went live, so
+  paid listing needs a refund (at once when a payment cannot be used or the admin closes or
+  deletes a paid job with days left; 2 days after a paid job is rejected before it went live, so
   its employer can still fix it), and when a scheduled task fails 3 times within 3 hours (at most
   once a day per task). At most 10 alerts go an hour; one that cannot go yet (the limit, or the
   platform did not take it) is sent by the `board-email-retry` schedule later, never dropped.

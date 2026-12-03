@@ -139,7 +139,7 @@ export function EmployerJobs() {
                         body:
                           j.status === 'pending_payment'
                             ? 'Its checkout was never finished. Closing it cancels that checkout; nothing is charged.'
-                            : 'It leaves the board at once and takes no more applications. Its applicants stay here.',
+                            : 'It leaves the board at once and takes no more applications. Its applicants stay here. Paid days it has left are not refunded.',
                         confirmLabel: 'Close job',
                         pendingLabel: 'Closing…',
                         action: () => close.mutateAsync(j.id),

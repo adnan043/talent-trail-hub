@@ -5,7 +5,7 @@ import {refreshActiveJobCount} from './employer';
 import {notifySettled} from './employer-notify';
 import {alertRefundFlagged} from '../owner-alerts';
 import {publishJob, submissionTarget} from './lifecycle';
-import {addDays, renewPeriod, takeBackDays} from './listing-clock';
+import {addDays, clockOf, DAY_MS, renewPeriod, takeBackDays} from './listing-clock';
 import {forgetPublicLists} from './public-cache';
 import {getBoardSettings} from './settings';
 
@@ -49,24 +49,29 @@ async function closedByBoard(t: PrismaClient, jobId: number): Promise<boolean> {
 const REFUND_FLAG = 'listing_order.refund_needed';
 
 /**
- * BIZ-02: a paid first post whose job never went live and is now off the board's path (rejected by
- * a moderator, closed by its employer while in review, closed when its employer deleted the
- * account). Nothing was delivered, so the board owes the money back, without any flag being set:
- * it stops matching by itself once the job is fixed and approved (`publishedAt` set) or the order
- * is refunded. A Prisma filter for `listing_orders`, used by the admin's list and the employer's billing.
+ * The board's refund rules (terms page, "Listings and payments"):
+ *   - a paid first post REJECTED by a moderator before it ever went live is refunded, unless its
+ *     employer fixes it and it is approved (this rule, below: listed while it stays rejected);
+ *   - a listing CLOSED by its employer (also by deleting the account) is not refunded;
+ *   - a listing CLOSED or DELETED by the board's admin is refunded for the paid periods still
+ *     running (`flagOrdersTakenDownByBoard`, flagged at once).
+ * `neverDelivered`: a paid first post whose job never went live and was rejected. Nothing was
+ * delivered, so the board owes the money back, without any flag being set: it stops matching by
+ * itself once the job is fixed and approved (`publishedAt` set) or the order is refunded. A Prisma
+ * filter for `listing_orders`, used by the admin's list and the employer's billing.
  */
 export const neverDelivered = {
   status: 'paid',
   kind: 'new',
   amountCents: {gt: 0},
   refundNeededAt: null,
-  job: {publishedAt: null, status: {in: ['rejected', 'closed']}},
+  job: {publishedAt: null, status: 'rejected'},
 } satisfies Prisma.ListingOrderWhereInput;
 
 /** The same rule for one order already read with its job's `publishedAt` and `status`. */
 export const isNeverDelivered = (o: {status: string; kind: string; amountCents: number; refundNeededAt: Date | null; job: {publishedAt: Date | null; status: string} | null}) =>
   o.status === 'paid' && o.kind === 'new' && o.amountCents > 0 && o.refundNeededAt === null &&
-  o.job !== null && o.job.publishedAt === null && (o.job.status === 'rejected' || o.job.status === 'closed');
+  o.job !== null && o.job.publishedAt === null && o.job.status === 'rejected';
 
 /**
  * Inside a transaction: flags the order once (`refund_needed_at`, listed on the admin's overview
@@ -337,34 +342,53 @@ export async function flagLatePayment(
 }
 
 /**
- * BIZ-02 (audit 3): the board's admin deletes a job. Its paid first post that never went live was
- * not delivered: flagged for a refund BEFORE the job row goes (the order keeps no job afterwards,
- * so the never-delivered rule could no longer see it). Inside the delete's transaction, with the
- * job row locked; the caller sends `alertFlagged` after the commit. A job that was live was
- * delivered (as the admin's close): not flagged.
+ * The board's admin closes or deletes a job (BIZ-02, audit 3; the board's refund rules above): the
+ * paid orders whose days were still to run are flagged for a refund. `job` is the job as it was
+ * BEFORE the admin's action. Never live: every paid order. Live, or in review with time left on its
+ * stopped clock: the newest paid orders, as many as cover the days that were left (older ones were
+ * used up). Rejected before it went live (deleted): its paid order. Expired or closed: nothing. Inside the action's transaction; the caller sends
+ * `alertFlagged` after the commit.
  */
-export async function flagOrdersOfDeletedJob(t: PrismaClient, jobId: number): Promise<Flagged[]> {
+export async function flagOrdersTakenDownByBoard(
+  t: PrismaClient,
+  job: {id: number; status: string; publishedAt: Date | null; expiresAt: Date | null; reviewSince: Date | null},
+  reason: string,
+  now = new Date()
+): Promise<Flagged[]> {
   const flagged: Flagged[] = [];
-  const job = await t.job.findUnique({where: {id: jobId}, select: {publishedAt: true}});
-  if (!job || job.publishedAt) return flagged;
+  const running = job.status === 'published' || job.status === 'pending_review';
+  // Rejected before it ever went live: already owed by the reject rule, and deleting the job must not
+  // lose it. Closed by its employer, expired: nothing is owed.
+  const owed = job.status === 'rejected' && !job.publishedAt;
+  if (!running && !owed) return flagged;
   const orders = await t.listingOrder.findMany({
-    where: {jobId, status: 'paid', kind: 'new', amountCents: {gt: 0}, refundNeededAt: null},
-    select: {id: true},
+    where: {jobId: job.id, status: 'paid', amountCents: {gt: 0}, refundNeededAt: null},
+    orderBy: {id: 'desc'},
+    select: {id: true, durationDays: true},
     take: 20,
   });
-  for (const o of orders) await flagInTransaction(t, o.id, 'its job was deleted by the board before it went live', flagged);
+  if (!job.publishedAt) {
+    for (const o of orders) await flagInTransaction(t, o.id, reason, flagged);
+    return flagged;
+  }
+  let left = job.expiresAt ? job.expiresAt.getTime() - clockOf(job, now).getTime() : 0;
+  for (const o of orders) {
+    if (left <= 0) break;
+    await flagInTransaction(t, o.id, reason, flagged);
+    left -= o.durationDays * DAY_MS;
+  }
   return flagged;
 }
 
-/** A rejected job's employer gets this long to fix and resubmit before the owner is emailed. */
+/** A rejected job's employer gets this long to fix and send it again before the owner is emailed. */
 const NEVER_DELIVERED_ALERT_AFTER_MS = 2 * 86_400_000;
 const NEVER_DELIVERED_ALERT_BATCH = 10;
 
 /**
  * BIZ-03 (audit 3): the owner is emailed about every paid first post that was never delivered
- * (`neverDelivered`: rejected, closed in review, its employer's account deleted), not only about
- * flagged orders. Run by the 10-minute `board-email-retry` task. A job changed within the last
- * 2 days waits (a rejected employer may still fix and resubmit it). Orders already alerted (or
+ * (`neverDelivered`: rejected before it went live), not only about flagged orders. Run by the
+ * 10-minute `board-email-retry` task. A job changed within the last 2 days waits (its employer
+ * may still fix it and send it again). Orders already alerted (or
  * waiting for another try) are skipped in the query, so each run reads only new ones, at most 10.
  */
 export async function alertNeverDelivered(db: PrismaClient, siteUrl: string, now = new Date()): Promise<number> {
@@ -373,7 +397,7 @@ export async function alertNeverDelivered(db: PrismaClient, siteUrl: string, now
     SELECT o."id" FROM "listing_orders" o
       JOIN "jobs" j ON j."id" = o."job_id"
      WHERE o."status" = 'paid' AND o."kind" = 'new' AND o."amount_cents" > 0 AND o."refund_needed_at" IS NULL
-       AND j."published_at" IS NULL AND j."status" IN ('rejected', 'closed') AND j."updated_at" < ${before}
+       AND j."published_at" IS NULL AND j."status" = 'rejected' AND j."updated_at" < ${before}
        AND NOT EXISTS (
          SELECT 1 FROM "audit_events" a
           WHERE a."target_type" = 'owner_alert' AND a."target_id" = 'refund:' || o."id"::text
@@ -382,7 +406,7 @@ export async function alertNeverDelivered(db: PrismaClient, siteUrl: string, now
      LIMIT ${NEVER_DELIVERED_ALERT_BATCH}`;
   let sent = 0;
   for (const r of rows) {
-    if (await alertRefundFlagged(db, r.id, 'its job was rejected or closed before it ever went live', siteUrl)) sent++;
+    if (await alertRefundFlagged(db, r.id, 'its job was rejected before it ever went live', siteUrl)) sent++;
   }
   return sent;
 }

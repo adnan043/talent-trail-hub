@@ -1,55 +1,88 @@
 ---
 /**
- * Privacy policy (F36): PRERENDERED placeholder text for the owner to replace (an editor is
- * Release 2). The retention periods come from the code constants (src/lib/board.ts), which the
- * nightly purge applies (src/server/board/tasks.ts).
+ * Privacy policy (F36, PRIV-01 audit 3): PRERENDERED. Who runs the board comes from `LEGAL`
+ * (src/content/site.ts, example values until the owner sets theirs); the retention periods come
+ * from the code constants (src/lib/board.ts), which the hourly purge applies
+ * (src/server/board/tasks.ts). Every statement here must stay true of the code: change both together.
  */
 import Base from '../layouts/Base.astro';
 import {APPLICATION_RETENTION_DAYS, EMAIL_LOG_RETENTION_DAYS, RESUME_RETENTION_DAYS} from '../lib/board';
+import {LEGAL} from '../content/site';
 import {staticContext} from '../server/page';
 import '../styles/board-pages.css';
 
 export const prerender = true;
 const {site, viewer} = await staticContext(Astro.request);
 const name = site?.name ?? 'This job board';
+const updated = new Date(`${LEGAL.updated}T00:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'});
+const months = Math.round(APPLICATION_RETENTION_DAYS / 30.4);
 ---
 
 <Base site={site} viewer={viewer} isStatic title="Privacy policy" description={`How ${name} collects, uses and deletes the personal data of candidates and employers.`}>
   <main id="main" tabindex="-1" class="wrap bp-page">
-    <div class="bp-alert bp-alert-note lg-alert" role="note">
-      <svg class="bp-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></svg>
-      <p><strong>Placeholder text: the board owner replaces it with their own policy before launch.</strong></p>
-    </div>
     <header class="bp-header">
       <div>
         <p class="bp-eyebrow">Legal</p>
         <h1>Privacy policy</h1>
+        <p>Last updated <time datetime={LEGAL.updated}>{updated}</time></p>
       </div>
     </header>
     <div class="lg-body">
       <section aria-labelledby="privacy-1">
         <h2 id="privacy-1">Who we are</h2>
-        <p><span data-brand-text="{name}">{name}</span> runs this job board. Employers post jobs; candidates search jobs freely and apply with a free job seeker account.</p>
+        <p><span data-brand-text="{name}">{name}</span> is run by {LEGAL.business}, {LEGAL.address} ("we"). We decide how the personal data on this board is used and are responsible for it. Employers post jobs; candidates search jobs freely and apply with a free job seeker account.</p>
+        <p>Questions or requests about your data: <a href={`mailto:${LEGAL.contactEmail}`}>{LEGAL.contactEmail}</a>.</p>
       </section>
       <section aria-labelledby="privacy-2">
         <h2 id="privacy-2">What we collect</h2>
         <ul>
-          <li>Candidates: your account (name and email) and the job seeker profile you fill in (photo, CV, phone, date of birth, gender, addresses, education, experience, skills, expected salary and profile link), and for each application its cover note, the consent you give and when.</li>
-          <li>Employers: your account, your company profile, your job posts and your orders.</li>
-          <li>Everyone: a keyed hash of your IP address to stop abuse, never the address itself. Saved jobs stay in your own browser.</li>
+          <li><strong>Candidates:</strong> your account (name and email) and the job seeker profile you fill in (photo, CV, phone, date of birth, gender, addresses, education, experience, skills, expected salary and profile link), and for each application its cover note, the consent you give and when.</li>
+          <li><strong>Employers:</strong> your account, your company profile and logo, your job posts and your orders. A payment record keeps the email the checkout was paid with, the amount and the date.</li>
+          <li><strong>Everyone with an account:</strong> the devices you are signed in on (the browser's name and when it was last used), so you can see and end those sessions; your two-step sign-in settings if you turn it on.</li>
+          <li><strong>Everyone:</strong> a keyed hash of your IP address to stop abuse (too many sign-ins, applications or views), never the address itself. Saved jobs stay in your own browser.</li>
         </ul>
       </section>
       <section aria-labelledby="privacy-3">
-        <h2 id="privacy-3">How we use it</h2>
-        <p>An application goes to the employer of the job you applied for: they see your profile and CV alongside it. We email you a confirmation when you apply, and again when you are shortlisted, approved or not selected. We never sell personal data.</p>
+        <h2 id="privacy-3">How we use it, and why we may</h2>
+        <ul>
+          <li><strong>To run your account and the service you asked for</strong> (our contract with you): signing you in, sending your application to the employer of the job you applied for, publishing an employer's jobs, taking payment for listings. An employer sees your profile, CV, date of birth and gender alongside your application, and nothing about your other applications.</li>
+          <li><strong>With your consent:</strong> each application is sent only after you tick the consent box, and the time and wording of that consent are kept with it.</li>
+          <li><strong>To keep the board safe</strong> (our legitimate interest): rate limits on hashed IP addresses, and an activity log of important actions (sign-ins to the admin, moderation, resume downloads by employers, deletions).</li>
+          <li><strong>To meet legal duties:</strong> payment and refund records for our accounts.</li>
+        </ul>
+        <p>We email you a confirmation when you apply, and again when you are shortlisted, approved or not selected; employers get emails about their jobs and orders. These are service emails: we send no newsletters or marketing. We never sell personal data.</p>
       </section>
       <section aria-labelledby="privacy-4">
-        <h2 id="privacy-4">How long we keep it</h2>
-        <p>The CV attached to an application is deleted from it {RESUME_RETENTION_DAYS} days after you apply, and the employer can no longer open it. Your profile, with its photo and CV, is kept until you replace them or delete your account; deleting your account deletes your profile and the applications you sent, with their CVs. An application itself (your name, email, phone, cover note and the employer's notes) is deleted {Math.round(APPLICATION_RETENTION_DAYS / 30.4)} months after you apply, and the log of emails we sent you after {EMAIL_LOG_RETENTION_DAYS} days. You can ask us to delete all your applications sooner.</p>
+        <h2 id="privacy-4">Who else handles it</h2>
+        <p>We use these service providers, only for the purposes above and under their own data protection terms:</p>
+        <ul>
+          <li>Our website platform, which hosts the site on Cloudflare's network, stores the database and uploaded files (photos, CVs, logos), and sends account emails (sign-in codes, password resets).</li>
+          <li>Resend, which delivers the board's emails (applications, status changes, job and order emails).</li>
+          <li>The platform's checkout and its payment processor (such as Stripe or PayPal), which take card payments. We never see or store your card number.</li>
+        </ul>
+        <p>Some of these providers may process data outside {LEGAL.country}; they do so under contracts that protect it.</p>
       </section>
       <section aria-labelledby="privacy-5">
-        <h2 id="privacy-5">Your rights</h2>
-        <p>You can ask to see, correct or delete your data. Contact the board owner and we will answer within 30 days.</p>
+        <h2 id="privacy-5">How long we keep it</h2>
+        <ul>
+          <li>The CV attached to an application is deleted from it {RESUME_RETENTION_DAYS} days after you apply, and the employer can no longer open it.</li>
+          <li>An application itself (your name, email, phone, cover note and the employer's notes) is deleted {months} months after you apply. You can ask us to delete all your applications sooner.</li>
+          <li>Your profile, with its photo and CV, is kept until you replace them or delete your account. Deleting your account deletes your profile and the applications you sent, with their CVs.</li>
+          <li>The log of emails we sent is deleted after {EMAIL_LOG_RETENTION_DAYS} days; signed-in devices when you sign out or the session ends.</li>
+          <li>Payment records (with the email the checkout was paid with) are kept for our accounts. The activity log is kept as our security record; it holds account numbers and hashed IP addresses, not your name, email or profile.</li>
+        </ul>
+      </section>
+      <section aria-labelledby="privacy-6">
+        <h2 id="privacy-6">Cookies</h2>
+        <p>We use only the cookies the site needs to work: to keep you signed in and to protect forms against forgery. There are no advertising or analytics cookies and no tracking scripts.</p>
+      </section>
+      <section aria-labelledby="privacy-7">
+        <h2 id="privacy-7">Your rights</h2>
+        <p>You can see and correct most of your data in your account, and delete your account there at any time. You can also ask us for a copy of your data, to correct or delete it, or object to how we use it: write to <a href={`mailto:${LEGAL.contactEmail}`}>{LEGAL.contactEmail}</a> and we will answer within 30 days. If you are not happy with our answer, you may complain to the data protection authority where you live.</p>
+      </section>
+      <section aria-labelledby="privacy-8">
+        <h2 id="privacy-8">Changes</h2>
+        <p>When this policy changes, the date at the top of this page changes with it.</p>
       </section>
     </div>
   </main>

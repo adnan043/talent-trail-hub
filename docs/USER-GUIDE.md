@@ -136,10 +136,11 @@ Items appear only if your role has the permission.
 2. Open a job to read it exactly as it will appear.
 3. **Approve** to publish it (the employer is emailed), or **Reject** with a reason (required, up to
    500 characters; the employer is emailed the reason).
-4. A rejected job that was **paid** can be fixed by its employer and sent back for review; its
-   payment still stands. If it is not fixed (or its employer closes it), the order shows under
-   **Refunds to make** on the Overview: refund it in the platform dashboard (refunds are not done
-   inside this app), and the board marks it refunded.
+4. A rejected job that was **paid** and never went live is refunded: its order shows under
+   **Refunds to make** on the Overview until its employer fixes it and it is approved. Refund it
+   in the platform dashboard (refunds are not done inside this app); the board marks it refunded.
+   A job closed by its employer is not refunded. A job **you** close or delete has the paid days it
+   had left listed under Refunds to make.
 
 Both actions are recorded in **Activity**.
 

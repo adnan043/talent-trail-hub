@@ -90,12 +90,12 @@ export function Jobs() {
       unfeature: {title: `Stop featuring “${job.title}”?`, body: 'It stays live, without the featured pin.', confirmLabel: 'Stop featuring', tone: 'primary' as const, done: 'No longer featured.'},
       close: {
         title: `Close “${job.title}”?`,
-        body: `It leaves the board at once; its page stays, marked closed. You can list it again later (a job with changes nobody approved goes through review first). To remove abusive content, delete the job${canModerate ? ' or block the company' : ''} instead.`,
+        body: `It leaves the board at once; its page stays, marked closed. Paid days it has left are listed under Refunds to make. You can list it again later (a job with changes nobody approved goes through review first). To remove abusive content, delete the job${canModerate ? ' or block the company' : ''} instead.`,
         confirmLabel: 'Close job',
         tone: 'danger' as const,
         done: 'Job closed.',
       },
-      delete: {title: `Delete “${job.title}”?`, body: 'The job, its applications and their resumes are deleted for good. Orders keep their record, and a paid post that never went live is listed under Refunds to make.', confirmLabel: 'Delete job', tone: 'danger' as const, done: 'Job deleted.'},
+      delete: {title: `Delete “${job.title}”?`, body: 'The job, its applications and their resumes are deleted for good. Orders keep their record, and paid days it has left are listed under Refunds to make.', confirmLabel: 'Delete job', tone: 'danger' as const, done: 'Job deleted.'},
       block: {title: `Block ${job.company}?`, body: 'All its jobs and its company page leave the board at once, and its employer can no longer post or change jobs. Nothing is deleted: you can unblock it later.', confirmLabel: 'Block company', tone: 'danger' as const, done: `${job.company} is blocked.`},
       unblock: {title: `Unblock ${job.company}?`, body: 'Its live jobs and company page are back on the board, and its employer can post again.', confirmLabel: 'Unblock company', tone: 'primary' as const, done: `${job.company} is unblocked.`},
     }[action];

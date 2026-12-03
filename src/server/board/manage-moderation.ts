@@ -335,7 +335,11 @@ export const manageModerationRoutes = new Hono()
           jobTitle: job.title,
           rejectionReason: reason,
           // BIZ-01: a paid job is fixed and sent again, not lost.
-          refundMessage: order ? 'Edit the job in your dashboard to fix it, and it goes back for review. What you paid for is kept until then.' : '',
+          refundMessage: order
+            ? job.publishedAt
+              ? 'Edit the job in your dashboard to fix it, and it goes back for review. Your paid days are kept until then.'
+              : 'Edit the job in your dashboard to fix it, and it goes back for review. If you would rather not, your payment will be refunded.'
+            : '',
           // A site path: sendBoardEmail makes it absolute, and on a single-company board (no
           // employer area) sends it to the home page instead.
           dashboardUrl: '/dashboard/employer/jobs',
@@ -347,7 +351,9 @@ export const manageModerationRoutes = new Hono()
       status: 'rejected',
       message: `${job.title} was rejected.`,
       refundNote: paid
-        ? `This job was paid for (${paid}). The employer can fix it and send it again. If they won't, refund the order in the platform dashboard: until then it is listed under "Refunds to make" when the job was never live.`
+        ? job.publishedAt
+          ? `This job was paid for (${paid}) and was live before: its paid days are kept while the employer fixes it. No refund is due.`
+          : `This job was paid for (${paid}) and never went live: it is listed under "Refunds to make". Refund it in the platform dashboard unless the employer fixes it and it is approved.`
         : null,
     };
     return c.json(body);

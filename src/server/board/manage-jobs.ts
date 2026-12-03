@@ -15,7 +15,7 @@ import {manageJobEditRoutes} from './manage-job-edit';
 import {actionsFor, actorOf, asObject, DAY_MS, effectiveStatus, deleteStoredFiles, handFilesToPurge, idParam, invalid, isFeaturedNow, notFound, refreshActiveJobCount} from './manage-shared';
 import {runExpiry} from './tasks';
 import {after} from './after';
-import {alertFlagged, flagOrdersOfDeletedJob} from './employer-settle';
+import {alertFlagged, flagOrdersTakenDownByBoard, type Flagged} from './employer-settle';
 import {notifyReviewers} from './review';
 
 /**
@@ -77,7 +77,7 @@ const daysBody = (max: number, required: boolean) =>
   });
 
 const guard = [withViewer, requireAuth, requirePermission(PERMISSIONS.JOB_MANAGE), withDb] as const;
-const jobFacts = {id: true, title: true, status: true, source: true, companyId: true, isFeatured: true, featuredUntil: true, publishedAt: true, expiresAt: true, needsReview: true} as const;
+const jobFacts = {id: true, title: true, status: true, source: true, companyId: true, isFeatured: true, featuredUntil: true, publishedAt: true, expiresAt: true, needsReview: true, reviewSince: true} as const;
 
 const NEEDS_REVIEW = problem('needs_review', 'This job has changes waiting for review. Approve it in Moderation first.');
 
@@ -230,11 +230,20 @@ export const manageJobRoutes = new Hono()
     if (job.status !== 'published' && job.status !== 'pending_review') {
       return c.json(problem('not_closable', 'Only live or in-review jobs can be closed.'), 409);
     }
-    const {count} = await db.job.updateMany({where: {id, status: job.status}, data: {status: 'closed'}});
-    if (!count) return c.json(problem('changed', 'This job changed in the meantime. Reload and try again.'), 409);
-    await audit(db, {...(await actorOf(c)), action: 'job_closed', target: ['job', id]});
+    // Closed by the board: the paid days still to run are refunded (the board's refund rules,
+    // employer-settle.ts), flagged in the close's transaction with the job locked.
+    const flagged = await db.$transaction(async tx => {
+      const t = tx as unknown as PrismaClient;
+      await t.$queryRaw`SELECT 1 FROM "jobs" WHERE "id" = ${id} FOR UPDATE`;
+      const {count} = await t.job.updateMany({where: {id, status: job.status, expiresAt: job.expiresAt}, data: {status: 'closed'}});
+      if (!count) return null;
+      return flagOrdersTakenDownByBoard(t, job, 'the board closed the listing with paid days left');
+    });
+    if (!flagged) return c.json(problem('changed', 'This job changed in the meantime. Reload and try again.'), 409);
+    await audit(db, {...(await actorOf(c)), action: 'job_closed', target: ['job', id], meta: {refundsFlagged: flagged.length}});
     await refreshActiveJobCount(db, job.companyId);
-    return c.json({ok: true});
+    await alertFlagged(db, flagged, c.req.url);
+    return c.json({ok: true, refundsFlagged: flagged.length});
   })
 
   .delete('/:id', ...guard, async c => {
@@ -276,9 +285,9 @@ export const manageJobRoutes = new Hono()
       const late = await t.application.findMany({where: {jobId: id}, select: {id: true, resumeFileId: true}, take: DELETE_BATCH});
       await handFilesToPurge(t, late.map(a => a.id), late.flatMap(a => (a.resumeFileId ? [a.resumeFileId] : [])));
       applications += late.length;
-      // BIZ-02 (audit 3): a paid first post that never went live is owed back; flagged while the
-      // order still knows its job (it keeps no job once the row goes).
-      const owed = await flagOrdersOfDeletedJob(t, id);
+      // Deleted by the board: its paid days still to run are refunded (BIZ-02, audit 3), judged by
+      // the job as it was before this delete closed it; flagged while the orders still know their job.
+      const owed: Flagged[] = await flagOrdersTakenDownByBoard(t, job, 'the board deleted the listing with paid days left');
       await t.job.delete({where: {id}, select: {id: true}});
       return owed;
     });

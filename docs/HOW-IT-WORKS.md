@@ -169,9 +169,12 @@ The platform gives the site these services. Their code is in `src/platform/` (de
 2. **Approve** publishes it (`publishJob`); an approved edit of a live job keeps its dates.
    The employer gets `job-approved`.
 3. **Reject** needs a reason; status `rejected`, employer gets `job-rejected`. The employer can fix
-   it and resubmit it (back to review; its paid order still stands). A paid first post that never
-   went live and is rejected or closed is listed under "Refunds to make" on the Overview
-   (`neverDelivered` in `src/server/board/employer-settle.ts`) until it is approved or refunded.
+   it and resubmit it (back to review; its paid order still stands). The refund rules (terms page,
+   `src/server/board/employer-settle.ts`): a paid first post rejected before it ever went live is
+   listed under "Refunds to make" on the Overview (`neverDelivered`) until it is approved or
+   refunded; a listing its employer closes (or deletes the account) is not refunded; a listing the
+   board's admin closes or deletes has its paid orders still running flagged for a refund
+   (`flagOrdersTakenDownByBoard`).
 4. Both are written to the audit log (`src/server/board/manage-moderation.ts`).
 5. **Employer edits are reviewed too** (`jobs.needs_review`). Saving an edit (`PUT /site-api/employer/jobs/:id`,
    `src/server/board/employer-routes.ts`) sets it, unless the board would publish at once and the job
