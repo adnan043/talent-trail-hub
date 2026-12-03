@@ -74,10 +74,10 @@ export const isNeverDelivered = (o: {status: string; kind: string; amountCents: 
  * is the look and the write in one step, so a webhook and a confirm at the same moment still flag
  * it ONCE (one audit row, one refund to make).
  */
-type Flagged = {orderId: number; reason: string};
+export type Flagged = {orderId: number; reason: string};
 
 /** `flagged`: collects the orders flagged NOW, for the owner's email after the commit (OPS-05). */
-async function flagInTransaction(t: PrismaClient, orderId: number, reason: string, flagged?: Flagged[]): Promise<void> {
+export async function flagInTransaction(t: PrismaClient, orderId: number, reason: string, flagged?: Flagged[]): Promise<void> {
   const {count} = await t.listingOrder.updateMany({where: {id: orderId, refundNeededAt: null}, data: {refundNeededAt: new Date()}});
   if (!count) return;
   console.error(`[payments] listing order ${orderId}: ${reason}; refund it in the platform dashboard`);
@@ -86,7 +86,7 @@ async function flagInTransaction(t: PrismaClient, orderId: number, reason: strin
 }
 
 /** After the commit: the owner hears of each refund to make once (OPS-05). Never throws. */
-async function alertFlagged(db: PrismaClient, flagged: Flagged[], requestUrl?: string): Promise<void> {
+export async function alertFlagged(db: PrismaClient, flagged: Flagged[], requestUrl?: string): Promise<void> {
   for (const f of flagged) await alertRefundFlagged(db, f.orderId, f.reason, requestUrl);
 }
 
@@ -241,10 +241,19 @@ export async function refundListingOrder(db: PrismaClient, checkoutId: string, r
     // gives back only its own days, so the renewal's stay (DATA-13).
     const others = await t.listingOrder.findMany({where: {jobId: order.jobId, status: 'paid', refundNeededAt: null, id: {not: order.id}}, select: {id: true, amountCents: true}, take: 20});
     if ((order.kind === 'renew' || others.length) && (await takeBack(t, jobOrder, refundedAt))) return;
+    // Read under the lock `takeBack` took; without it there is no other order at stake.
+    const job = await t.job.findUnique({where: {id: order.jobId}, select: {status: true, expiresAt: true}});
+    const now = new Date();
+    const running = job?.status === 'pending_review' || (job?.status === 'published' && job.expiresAt !== null && job.expiresAt > now);
     await t.job.updateMany({where: {id: order.jobId, status: 'pending_review'}, data: {status: 'rejected', rejectionReason: 'Payment refunded'}});
     await t.job.updateMany({where: {id: order.jobId, status: 'published'}, data: {status: 'closed'}});
-    // Nothing of the listing is left: the other orders paid for it are owed back too.
-    for (const other of others) if (other.amountCents > 0) await flagInTransaction(t, other.id, 'the listing it extended was refunded and taken down', flagged);
+    // BIZ-01 (audit 3): the other orders are owed back only for days they paid that were still
+    // AHEAD: a first post refunded under a renewal takes the listing down while the renewal's days
+    // were still to come. A renewal refunded when nothing but its own days was left, or any refund
+    // of a job already expired or closed, leaves the other orders fully delivered: never flagged.
+    if (running && order.kind === 'new') {
+      for (const other of others) if (other.amountCents > 0) await flagInTransaction(t, other.id, 'the first post it extended was refunded and the listing taken down with days left', flagged);
+    }
     await refreshActiveJobCount(t, order.companyId);
   });
   await alertFlagged(db, flagged);
@@ -296,4 +305,84 @@ async function takeBack(
   });
   await refreshActiveJobCount(t, order.companyId);
   return true;
+}
+
+/**
+ * DATA-01 (audit 3): a checkout paid AFTER its order failed (superseded by another checkout, the
+ * unpaid job closed, or swept as abandoned). The money was taken, so the order is `paid` from now
+ * on, with the charged amount, AND flagged for a refund in the same transaction: it is
+ * listed under "Refunds to make" and as "refund pending" in the employer's billing (both read paid
+ * orders). It never moves its job. A refund event that came first left it `refunded`: nothing to do.
+ */
+export async function flagLatePayment(
+  db: PrismaClient,
+  orderId: number,
+  payment: {amountCents: number; currency?: string; paidAt?: Date | null}
+): Promise<void> {
+  const flagged: Flagged[] = [];
+  await db.$transaction(async tx => {
+    const t = tx as unknown as PrismaClient;
+    const {count} = await t.listingOrder.updateMany({
+      where: {id: orderId, status: 'failed'},
+      data: {
+        status: 'paid',
+        paidAt: payment.paidAt ?? new Date(),
+        amountCents: payment.amountCents,
+        ...(payment.currency ? {currency: payment.currency.toUpperCase().slice(0, 3)} : {}),
+      },
+    });
+    if (count) await flagInTransaction(t, orderId, 'a superseded or failed checkout was paid', flagged);
+  });
+  await alertFlagged(db, flagged);
+}
+
+/**
+ * BIZ-02 (audit 3): the board's admin deletes a job. Its paid first post that never went live was
+ * not delivered: flagged for a refund BEFORE the job row goes (the order keeps no job afterwards,
+ * so the never-delivered rule could no longer see it). Inside the delete's transaction, with the
+ * job row locked; the caller sends `alertFlagged` after the commit. A job that was live was
+ * delivered (as the admin's close): not flagged.
+ */
+export async function flagOrdersOfDeletedJob(t: PrismaClient, jobId: number): Promise<Flagged[]> {
+  const flagged: Flagged[] = [];
+  const job = await t.job.findUnique({where: {id: jobId}, select: {publishedAt: true}});
+  if (!job || job.publishedAt) return flagged;
+  const orders = await t.listingOrder.findMany({
+    where: {jobId, status: 'paid', kind: 'new', amountCents: {gt: 0}, refundNeededAt: null},
+    select: {id: true},
+    take: 20,
+  });
+  for (const o of orders) await flagInTransaction(t, o.id, 'its job was deleted by the board before it went live', flagged);
+  return flagged;
+}
+
+/** A rejected job's employer gets this long to fix and resubmit before the owner is emailed. */
+const NEVER_DELIVERED_ALERT_AFTER_MS = 2 * 86_400_000;
+const NEVER_DELIVERED_ALERT_BATCH = 10;
+
+/**
+ * BIZ-03 (audit 3): the owner is emailed about every paid first post that was never delivered
+ * (`neverDelivered`: rejected, closed in review, its employer's account deleted), not only about
+ * flagged orders. Run by the 10-minute `board-email-retry` task. A job changed within the last
+ * 2 days waits (a rejected employer may still fix and resubmit it). Orders already alerted (or
+ * waiting for another try) are skipped in the query, so each run reads only new ones, at most 10.
+ */
+export async function alertNeverDelivered(db: PrismaClient, siteUrl: string, now = new Date()): Promise<number> {
+  const before = new Date(now.getTime() - NEVER_DELIVERED_ALERT_AFTER_MS);
+  const rows = await db.$queryRaw<{id: number}[]>`
+    SELECT o."id" FROM "listing_orders" o
+      JOIN "jobs" j ON j."id" = o."job_id"
+     WHERE o."status" = 'paid' AND o."kind" = 'new' AND o."amount_cents" > 0 AND o."refund_needed_at" IS NULL
+       AND j."published_at" IS NULL AND j."status" IN ('rejected', 'closed') AND j."updated_at" < ${before}
+       AND NOT EXISTS (
+         SELECT 1 FROM "audit_events" a
+          WHERE a."target_type" = 'owner_alert' AND a."target_id" = 'refund:' || o."id"::text
+            AND a."action" IN ('owner_alert.sent', 'owner_alert.pending'))
+     ORDER BY o."id"
+     LIMIT ${NEVER_DELIVERED_ALERT_BATCH}`;
+  let sent = 0;
+  for (const r of rows) {
+    if (await alertRefundFlagged(db, r.id, 'its job was rejected or closed before it ever went live', siteUrl)) sent++;
+  }
+  return sent;
 }

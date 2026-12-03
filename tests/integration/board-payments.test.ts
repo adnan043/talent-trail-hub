@@ -585,4 +585,84 @@ describe.skipIf(!DATABASE_URL)('board payments: the paid listing path (integrati
     expect(after.isFeatured).toBe(true);
     expect(after.featuredUntil!.getTime()).toBeGreaterThan(Date.now() + 25 * DAY);
   });
+  // ---- Third audit: BIZ-01, BIZ-02, DATA-01 ----
+  it('(19) BIZ-01: refunding a renewal after the whole listing ran out flags nothing; the first post was delivered', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    const renewId = await renewPaid(jobId);
+    // Both periods used up: the job expired.
+    await db.job.update({where: {id: jobId}, data: {status: 'expired', expiresAt: new Date(Date.now() - DAY)}});
+    await deliver('payment.refunded', refundOf(renewId));
+    expect((await jobOf(jobId)).status).toBe('expired');
+    expect((await db.listingOrder.findUniqueOrThrow({where: {id: orderId}, select: {refundNeededAt: true}})).refundNeededAt).toBeNull();
+    expect(await refundsList()).toEqual([]);
+    expect(await pending(orderId)).toBe(false);
+  });
+
+  it('(19b) BIZ-01: a renewal refunded 10 days into its period takes the job down; the used first post is not flagged', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    const renewId = await renewPaid(jobId);
+    // 30 + 60 days bought; 40 have passed: 50 left, all of them the renewal's.
+    await db.job.update({where: {id: jobId}, data: {expiresAt: new Date(Date.now() + 50 * DAY)}});
+    await deliver('payment.refunded', refundOf(renewId));
+    expect((await jobOf(jobId)).status).toBe('closed');
+    expect(await refundsList()).toEqual([]);
+    expect(await pending(orderId)).toBe(false);
+    expect(await db.auditEvent.count({where: {action: 'listing_order.refund_needed'}})).toBe(0);
+  });
+
+  it('(19c) BIZ-01: a first post refunded under a renewal with days still ahead flags the renewal', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    const renewId = await renewPaid(jobId);
+    const renewal = await db.listingOrder.findUniqueOrThrow({where: {checkoutId: renewId}, select: {id: true}});
+    // 20 days left: fewer than the first post's 30, so taking those back leaves nothing.
+    await db.job.update({where: {id: jobId}, data: {expiresAt: new Date(Date.now() + 20 * DAY)}});
+    await deliver('payment.refunded', refundOf(checkoutId, 9900));
+    expect((await jobOf(jobId)).status).toBe('closed');
+    expect(await refundsList()).toEqual([renewal.id]);
+  });
+
+  it('(20) BIZ-02: the admin deleting a paid job that never went live lists its order as a refund to make', async () => {
+    await moderation('all');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    expect((await jobOf(jobId)).status).toBe('pending_review');
+    const res = await owner.request('DELETE', `/site-api/manage/jobs/${jobId}`);
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(await db.listingOrder.findUniqueOrThrow({where: {id: orderId}, select: {jobId: true, status: true, refundNeededAt: true}})).toMatchObject({jobId: null, status: 'paid', refundNeededAt: expect.any(Date)});
+    expect(await refundsList()).toEqual([orderId]);
+    expect(await pending(orderId)).toBe(true);
+  });
+
+  it('(20b) BIZ-02: deleting a job that was live flags nothing (it was delivered)', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    await deliver('checkout.paid', pay(checkoutId));
+    expect((await owner.request('DELETE', `/site-api/manage/jobs/${jobId}`)).status).toBe(200);
+    expect((await db.listingOrder.findUniqueOrThrow({where: {id: orderId}, select: {refundNeededAt: true}})).refundNeededAt).toBeNull();
+    expect(await refundsList()).toEqual([]);
+  });
+
+  it('(21) DATA-01: a failed checkout paid late is paid, flagged, listed and shown as refund pending; the job stays unpaid', async () => {
+    await moderation('auto');
+    const {jobId, checkoutId, orderId} = await postPaid();
+    // Superseded or swept: the order failed before the payment came.
+    await db.listingOrder.update({where: {id: orderId}, data: {status: 'failed'}});
+    expect((await deliver('checkout.paid', pay(checkoutId))).status).toBe(200);
+    expect(await db.listingOrder.findUniqueOrThrow({where: {id: orderId}, select: {status: true, amountCents: true, refundNeededAt: true}})).toMatchObject({status: 'paid', amountCents: 9900, refundNeededAt: expect.any(Date)});
+    expect((await jobOf(jobId)).status).toBe('pending_payment');
+    expect(await refundsList()).toEqual([orderId]);
+    expect(await pending(orderId)).toBe(true);
+    // The same event again changes nothing; the refund clears it.
+    await deliver('checkout.paid', checkouts.get(checkoutId));
+    expect(await db.auditEvent.count({where: {action: 'listing_order.refund_needed'}})).toBe(1);
+    await deliver('payment.refunded', refundOf(checkoutId, 9900));
+    expect(await refundsList()).toEqual([]);
+    expect((await db.listingOrder.findUniqueOrThrow({where: {id: orderId}, select: {status: true}})).status).toBe('refunded');
+  });
 });

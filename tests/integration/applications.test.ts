@@ -755,6 +755,13 @@ describe.skipIf(!DATABASE_URL)('applications (integration, real Postgres)', () =
     expect((await guest.get(`/site-api/jobs/${jobA.slug}`)).status).toBe(404);
     expect((await guest.get('/site-api/companies/a-co')).status).toBe(404);
     expect(await db.company.findUniqueOrThrow({where: {slug: 'a-co'}, select: {isBlocked: true, ownerSuspended: true}})).toEqual({isBlocked: true, ownerSuspended: true});
+    // SEC-01 (audit 3): no unblock while the account is suspended, whoever asks (the owner here).
+    const aCo = await db.company.findUniqueOrThrow({where: {slug: 'a-co'}, select: {id: true}});
+    const unblock = await owner.post(`/site-api/manage/companies/${aCo.id}/block`, {blocked: false});
+    expect(unblock.status).toBe(409);
+    expect(unblock.json.error).toBe('owner_suspended');
+    expect(await db.company.findUniqueOrThrow({where: {slug: 'a-co'}, select: {isBlocked: true, ownerSuspended: true}})).toEqual({isBlocked: true, ownerSuspended: true});
+    expect((await guest.get(`/site-api/jobs/${jobA.slug}`)).status).toBe(404);
     expect((await owner.request('PATCH', `/site-api/admin/users/${id}`, {status: 'active'})).status).toBe(200);
     expect(await listed()).toBe(true);
     expect((await guest.get(`/site-api/jobs/${jobA.slug}`)).status).toBe(200);

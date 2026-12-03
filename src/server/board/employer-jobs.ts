@@ -42,7 +42,8 @@ export const jobActions = (status: JobStatus, publishedAt: Date | null, paid = f
 export const isEditable = (status: JobStatus, paid = false) => EDITABLE.includes(status) || (paid && RESUBMITTABLE.includes(status));
 
 /** Only the existence of a paid order for the job: one row at most. */
-const paidOrderSelect = {orders: {where: {status: 'paid'}, select: {id: true}, take: 1}} as const;
+/** A paid order that still pays for the job (one flagged for a refund is owed back: DATA-01). */
+const paidOrderSelect = {orders: {where: {status: 'paid', refundNeededAt: null}, select: {id: true}, take: 1}} as const;
 
 /**
  * Checks the values (the same rules as the form) and that the category exists and is active.

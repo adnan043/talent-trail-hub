@@ -103,8 +103,9 @@ export const employerJobRoutes = new Hono<Env>()
       if (!row) return null;
       const current = effectiveStatus(row);
       // A rejected job is resubmitted only while it is still paid for, read under the lock so a
-      // refund landing now is seen (BIZ-01).
-      const paid = current === 'rejected' ? (await t.listingOrder.count({where: {jobId: job.id, status: 'paid'}})) > 0 : false;
+      // refund landing now is seen (BIZ-01). An order flagged for a refund (a late payment of a
+      // failed checkout, DATA-01) is owed back, so it never counts.
+      const paid = current === 'rejected' ? (await t.listingOrder.count({where: {jobId: job.id, status: 'paid', refundNeededAt: null}})) > 0 : false;
       if (!isEditable(current, paid)) return null;
       const content = {...base, needsReview: !(target === 'published' && current === 'published')};
       if (current === 'rejected') {

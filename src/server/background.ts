@@ -4,7 +4,8 @@ import {config} from '../platform/config';
 import {getDb} from '../platform/db';
 import {retryBoardEmails} from './board/email';
 import {auditWorthy, runExpiry, runPurge, type TaskResult} from './board/tasks';
-import {noteTaskFailure} from './owner-alerts';
+import {alertNeverDelivered} from './board/employer-settle';
+import {noteTaskFailure, retryOwnerAlerts} from './owner-alerts';
 
 /**
  * This site's BACKGROUND JOBS: one handler per list (docs/agent/background-jobs.md).
@@ -50,8 +51,25 @@ async function runTask(action: string, task: typeof runExpiry): Promise<TaskResu
   return result;
 }
 
+/**
+ * The 10-minute run: board emails that failed for a passing reason, then the owner's alerts that
+ * could not go yet (OPS-01, audit 3), then a first alert for each paid post that was never
+ * delivered (BIZ-03, audit 3). Each part is bounded; the alerts never throw.
+ */
+async function retryEmailsAndAlerts(db: Parameters<typeof retryBoardEmails>[0], url: string): Promise<TaskResult> {
+  const emails = await retryBoardEmails(db, url);
+  const alerts = await retryOwnerAlerts(db, url);
+  let refundAlertsSent = 0;
+  try {
+    refundAlertsSent = await alertNeverDelivered(db, url);
+  } catch (err) {
+    console.warn(`[owner-alert] never-delivered orders not read: ${(err as Error).name}`);
+  }
+  return {summary: {...emails.summary, ownerAlertsResent: alerts.alertsSent, ownerAlertsWaiting: alerts.alertsWaiting, refundAlertsSent}};
+}
+
 export const background = defineBackground({
   'board-expiry': () => runTask('task.expire_jobs', runExpiry),
   'board-purge': () => runTask('task.purge_resumes', runPurge),
-  'board-email-retry': () => runTask('task.retry_emails', retryBoardEmails),
+  'board-email-retry': () => runTask('task.retry_emails', retryEmailsAndAlerts),
 });

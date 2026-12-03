@@ -170,10 +170,13 @@ In the editor, type "publish". The platform then runs:
 ## 7. Where to look when something fails
 
 - **You get an email** (sent to your platform account, never to an address on the site) when a
-  paid listing needs a refund, and when a scheduled task fails 3 times within 3 hours (at most
-  once a day per task, at most 10 alerts an hour).
+  paid listing needs a refund (at once when a payment cannot be used or the admin deletes a paid
+  job that never went live; 2 days after a paid job is rejected or closed before it went live, so
+  its employer can still fix it), and when a scheduled task fails 3 times within 3 hours (at most
+  once a day per task). At most 10 alerts go an hour; one that cannot go yet (the limit, or the
+  platform did not take it) is sent by the `board-email-retry` schedule later, never dropped.
 - **Refunds to make** on the Overview (`/dashboard/`): paid orders that were never delivered.
-  Refund each in the platform dashboard (Payments).
+  Refund each in the platform dashboard (Payments); it leaves the list once the refund comes back.
 - **Email log** (`/dashboard/manage/emails`): "Failed" emails, and "Trying again soon" ones the
   `board-email-retry` schedule will send again.
 - **Jobs tab** in the platform dashboard: each schedule's runs and failures; **Activity**

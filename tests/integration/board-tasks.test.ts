@@ -330,6 +330,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     const recentJob = await unpaid();
     const paidJob = await unpaid();
     const recentOrderJob = await unpaid();
+    const latePaidJob = await unpaid();
     const live = await job(co.id, {expiresAt: new Date(Date.now() + 10 * DAY)});
     const order = (jobId: number, status: string, createdAt: Date, kind = 'new') =>
       db.listingOrder.create({data: {companyId: co.id, jobId, kind, status, tierName: 'Basic', durationDays: 30, amountCents: 1000, createdAt}, select: {id: true}});
@@ -338,11 +339,15 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     const oPaid = await order(paidJob.id, 'paid', old);
     const oRecent = await order(recentOrderJob.id, 'pending', new Date());
     const oRenew = await order(live.id, 'pending', old, 'renew');
+    // DATA-01 (audit 3): a failed checkout paid late is flagged for a refund: owed back, so its job
+    // is still abandoned.
+    const oLate = await order(latePaidJob.id, 'paid', old);
+    await db.listingOrder.update({where: {id: oLate.id}, data: {refundNeededAt: old}});
     // updated_at is set by Prisma on every write: backdated in SQL.
-    await db.$executeRaw`UPDATE "jobs" SET "updated_at" = ${old} WHERE "id" = ANY(${[abandoned.id, paidJob.id, recentOrderJob.id]}::int[])`;
+    await db.$executeRaw`UPDATE "jobs" SET "updated_at" = ${old} WHERE "id" = ANY(${[abandoned.id, paidJob.id, recentOrderJob.id, latePaidJob.id]}::int[])`;
 
     const run = await runPurge(db, URL_);
-    expect(run.summary).toMatchObject({checkoutsAbandoned: 3, abandonedJobsClosed: 1});
+    expect(run.summary).toMatchObject({checkoutsAbandoned: 3, abandonedJobsClosed: 2});
     const orders = new Map((await db.listingOrder.findMany({select: {id: true, status: true}})).map(o => [o.id, o.status]));
     expect(orders.get(oAbandoned.id)).toBe('failed');
     expect(orders.get(oRecentJob.id)).toBe('failed');
@@ -351,6 +356,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     expect(orders.get(oRecent.id)).toBe('pending');
     const jobs = new Map((await db.job.findMany({select: {id: true, status: true}})).map(x => [x.id, x.status]));
     expect(jobs.get(abandoned.id)).toBe('closed');
+    expect(jobs.get(latePaidJob.id)).toBe('closed');
     // Updated within the week (a new checkout), paid, or with a checkout still open: left alone.
     expect(jobs.get(recentJob.id)).toBe('pending_payment');
     expect(jobs.get(paidJob.id)).toBe('pending_payment');

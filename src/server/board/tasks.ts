@@ -1,4 +1,4 @@
-import type {PrismaClient} from '../../generated/prisma/client';
+import type {Prisma, PrismaClient} from '../../generated/prisma/client';
 import {APPLICATION_RETENTION_DAYS, EMAIL_LOG_RETENTION_DAYS, RESUME_RETENTION_DAYS} from '../../lib/board';
 import {fileInUse, sweepOrphanProfiles} from './applicant-profile';
 import {SiteKeyMissing} from '../../platform/api';
@@ -217,7 +217,7 @@ export const TASK_AUDIT_ACTIONS = ['task.expire_jobs', 'task.purge_resumes', 'ta
  * OPS-08: summary counts that are housekeeping, not news: rate-limit rows swept every hour, emails
  * still waiting, files storage keeps refusing, old task rows swept. A run with only these writes no audit row.
  */
-const ROUTINE_COUNTS = new Set(['attemptsSwept', 'emailsStillFailing', 'resumesBacklog', 'resumesFailed', 'uploadsFailed', 'taskAuditsDeleted']);
+const ROUTINE_COUNTS = new Set(['attemptsSwept', 'emailsStillFailing', 'resumesBacklog', 'resumesFailed', 'uploadsFailed', 'taskAuditsDeleted', 'ownerAlertsWaiting']);
 /** Whether a scheduled run did real work worth a row in the activity log. */
 export const auditWorthy = (summary: Record<string, number>) => Object.entries(summary).some(([k, n]) => n > 0 && !ROUTINE_COUNTS.has(k));
 
@@ -256,7 +256,13 @@ async function sweepAbandonedCheckouts(db: PrismaClient, now: Date, until: numbe
     if (due.length < 500) break;
   }
   // Untouched for as long: a job re-submitted to a new checkout was updated then (employer.ts).
-  const abandoned = {status: 'pending_payment', updatedAt: {lt: cutoff}, orders: {none: {status: {in: ['pending', 'paid']}}}};
+  // A paid order flagged for a refund (a late payment of a failed checkout, DATA-01 audit 3) is
+  // owed back, not paid for: it does not keep the job waiting.
+  const abandoned = {
+    status: 'pending_payment',
+    updatedAt: {lt: cutoff},
+    orders: {none: {OR: [{status: 'pending'}, {status: 'paid', refundNeededAt: null}]}},
+  } satisfies Prisma.JobWhereInput;
   for (let batch = 0; batch < MAX_BATCHES && Date.now() < until; batch++) {
     const due = await db.job.findMany({where: abandoned, select: {id: true}, orderBy: {id: 'asc'}, take: 500});
     if (!due.length) break;
