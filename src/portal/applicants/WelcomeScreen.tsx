@@ -1,6 +1,8 @@
 import {useMutation, useQueryClient} from '@tanstack/react-query';
 import {useNavigate, useSearch} from '@tanstack/react-router';
-import {useEffect, useRef} from 'react';
+import {useEffect, useRef, useState} from 'react';
+
+import {takeWelcomeMark} from '../../lib/welcome-mark';
 
 import {useMe} from '../shared';
 import {Button, Card, ErrorNote, Icon, LoadingBlock} from '../ui';
@@ -23,30 +25,8 @@ export function welcomeSearch(search: Record<string, unknown>): {as?: 'applicant
   return {...(as ? {as} : {}), ...(next ? {next} : {})};
 }
 
-/**
- * Whether `?as=` may act on its own: only when this page was opened from this site (the sign-up
- * page, a job's "Set up my profile"). A link from anywhere else (an email, another site) shows the
- * choice instead, so it can never turn an account into a job seeker account without a click.
- */
-const fromThisSite = (): boolean => {
-  // The sign-up page leaves this mark (its code step hides the referrer: it has a secret in its address).
-  try {
-    if (sessionStorage.getItem(WELCOME_MARK) === 'applicant') {
-      sessionStorage.removeItem(WELCOME_MARK);
-      return true;
-    }
-  } catch {
-    // No storage: the referrer below decides.
-  }
-  try {
-    return document.referrer !== '' && new URL(document.referrer).origin === window.location.origin;
-  } catch {
-    return false;
-  }
-};
-
-/** Set by `/account/register/` for the welcome step it sends a new job seeker to. */
-export const WELCOME_MARK = 'welcome-as';
+// Re-exported for older imports; the mark and the decision live in src/lib/welcome-mark.ts.
+export {WELCOME_MARK} from '../../lib/welcome-mark';
 
 export function Welcome() {
   const me = useMe();
@@ -56,7 +36,9 @@ export function Welcome() {
   const queryClient = useQueryClient();
   const kind = me.data?.account.kind;
   const next = search.next;
-  const asApplicant = search.as === 'applicant' && fromThisSite();
+  // Only the sign-up page's (or an in-site click's) one-time mark lets `?as=applicant` act without
+  // a click; never the referrer (audit SEC-08). Read once: the mark is removed as it is read.
+  const [asApplicant] = useState(() => takeWelcomeMark(search.as));
   // A single-company board has no employer sign-up: only the job seeker choice.
   const single = me.data?.board.singleCompany ?? false;
 

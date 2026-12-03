@@ -179,6 +179,7 @@ const {site, viewer} = await staticContext(Astro.request);
   import {employmentLabel, formatSalary, workplaceAndPlace} from '../../lib/job-display';
   import {bindPasswordChecks, bindPasswordReveal, passwordChecks} from '../../lib/password-checks';
   import {AUTH_RULES, passwordMeetsRules} from '../../lib/rules';
+  import {markWelcomeApplicant} from '../../lib/welcome-mark';
   import type {JobDetailResponse, PublicTier} from '../../lib/types-public';
   import {siteFetch} from '../../platform/browser';
 
@@ -248,13 +249,8 @@ const {site, viewer} = await staticContext(Astro.request);
     const afterSignUp = () => {
       const kind = [...kinds].find(input => input.checked)?.value === 'company' ? 'company' : 'applicant';
       const back = kind === 'applicant' && next !== '/dashboard' ? `&next=${encodeURIComponent(next)}` : '';
-      // Lets the welcome step set up the job seeker profile on its own (WELCOME_MARK in
-      // src/portal/applicants/WelcomeScreen.tsx): a link from anywhere else needs a click.
-      try {
-        if (kind === 'applicant') sessionStorage.setItem('welcome-as', 'applicant');
-      } catch {
-        // No storage: the welcome step asks with a button instead.
-      }
+      // Lets the welcome step set up the job seeker profile on its own (src/lib/welcome-mark.ts): a link from anywhere else needs a click.
+      if (kind === 'applicant') markWelcomeApplicant();
       return `/dashboard/welcome?as=${kind}${back}`;
     };
     const email = form.elements.namedItem('email') as HTMLInputElement;

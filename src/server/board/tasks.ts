@@ -6,7 +6,7 @@ import {deleteFile} from '../files';
 import {sendBoardEmail} from './email';
 import {forgetPublicLists} from './public-cache';
 import {getBoardSettings, isSingleCompany} from './settings';
-import {eraseApplications} from './privacy-erase';
+import {eraseApplications, sweepOrphanApplications} from './privacy-erase';
 
 /**
  * The board's scheduled work as plain functions: run by the background jobs (src/server/background.ts,
@@ -129,18 +129,21 @@ export async function runExpiry(db: PrismaClient, requestUrl: string, now = new 
     deadline
   );
 
-  // Featured upgrades end on their own date, whatever the listing does.
+  // Featured upgrades end on their own date, whatever the listing does, except while the job's
+  // clock is stopped for a review (`reviewSince`): approval moves `featuredUntil` on by the time it
+  // waited, so the paid featured days are not lost to a slow review (CODE-02).
+  const notPaused = {isFeatured: true, featuredUntil: {lte: now}, reviewSince: null};
   let unfeatured = 0;
   for (let batch = 0; batch < MAX_BATCHES && Date.now() < deadline; batch++) {
     const due = await db.job.findMany({
-      where: {isFeatured: true, featuredUntil: {lte: now}},
+      where: notPaused,
       select: {id: true},
       orderBy: {id: 'asc'},
       take: 500,
     });
     if (!due.length) break;
     const {count} = await db.job.updateMany({
-      where: {id: {in: due.map(j => j.id)}, isFeatured: true, featuredUntil: {lte: now}},
+      where: {id: {in: due.map(j => j.id)}, ...notPaused},
       data: {isFeatured: false},
     });
     unfeatured += count;
@@ -203,10 +206,14 @@ export async function runPurge(db: PrismaClient, requestUrl: string, now = new D
   let uploadsSwept = 0;
   let profilesSwept = 0;
   let applicationsDeleted = 0;
+  let orphanApplicationsDeleted = 0;
 
   try {
     // 0. Job seeker profiles of deleted accounts (the delete hook missed them): before step 2,
     //    which then deletes any of their files storage refused just now.
+    // 0a. Applications of deleted accounts (CODE-03, the same hook's other half): BEFORE the
+    //     profiles, so a profile CV they shared is free to go with the profile.
+    orphanApplicationsDeleted = (await sweepOrphanApplications(db, deadline)).count;
     profilesSwept = await sweepOrphanProfiles(db, requestUrl, deadline);
 
     // 1. Resumes past retention: delete the file FIRST, then clear the fields only if they still
@@ -312,6 +319,7 @@ export async function runPurge(db: PrismaClient, requestUrl: string, now = new D
       attemptsSwept,
       profilesSwept,
       applicationsDeleted,
+      orphanApplicationsDeleted,
       emailLogsDeleted,
     },
   };

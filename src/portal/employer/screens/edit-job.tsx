@@ -55,6 +55,9 @@ export function EditEmployerJob() {
       ) : (
         <Card>
           {detail.status === 'published' && <Notice tone="info">If this board reviews jobs, saving takes the job off the board until the changes are approved.</Notice>}
+          {detail.status === 'rejected' && (
+            <Notice tone="info">This job was not approved. Fix what the reviewer asked for and save: it goes back for review, and what you paid for is kept.</Notice>
+          )}
           <JobForm
             initial={detail.values}
             // The active categories, and the job's own one although it was hidden since (kept unchanged).
@@ -65,7 +68,7 @@ export function EditEmployerJob() {
             onSubmit={values => save.mutate(values)}
             pending={save.isPending}
             serverErrors={fieldErrors}
-            submitLabel="Save changes"
+            submitLabel={detail.status === 'rejected' ? 'Send for review' : 'Save changes'}
             secondary={<Link className={buttonClass({variant: 'secondary'})} to="/employer/jobs" disabled={save.isPending}>Cancel</Link>}
             status={save.error && !fieldErrors ? <Notice tone="danger">{save.error.message}</Notice> : null}
           />

@@ -5,7 +5,7 @@ import {app} from '../../src/server/app';
 import {forgetBoardSettings} from '../../src/server/board/brand';
 import {runPurge} from '../../src/server/board/tasks';
 import {overLimit} from '../../src/server/routes/applications';
-import {Browser, configureEnv, DATABASE_URL, db, ORIGIN, resetDatabase, signedIn, userId} from './support/harness';
+import {Browser, configureEnv, DATABASE_URL, db, ORIGIN, ownerSignedIn, resetDatabase, signedIn, userId} from './support/harness';
 
 /**
  * Apply + applicants (F4, F16, F36, F39) against a real Postgres: applying needs a job seeker
@@ -641,6 +641,94 @@ describe.skipIf(!DATABASE_URL)('applications (integration, real Postgres)', () =
     const staff = await admin.get(`/site-api/applications/jobs/${jobA.id}/applicants`);
     expect(staff.status).toBe(200);
     expect(JSON.stringify(staff.json)).toContain('waiting@example.test');
+  });
+
+  it('DATA-10: an apply that meets a delete-account in flight stores nothing once the account is gone', async () => {
+    const seeker = await applicant('late@example.test', '198.51.100.43');
+    const id = await userId('late@example.test');
+    // The kit's DELETE of the account, caught after the session check passed and before the insert:
+    // the row is locked as a DELETE locks it, the apply runs into it, then the delete commits.
+    let res: Awaited<ReturnType<typeof apply>> | undefined;
+    await db.$transaction(
+      async tx => {
+        await tx.$queryRaw`SELECT "id" FROM "users" WHERE "id" = ${id} FOR UPDATE`;
+        const pending = apply(seeker, jobA.slug).then(r => (res = r));
+        await new Promise(resolve => setTimeout(resolve, 800));
+        await tx.user.delete({where: {id}});
+        void pending;
+      },
+      {timeout: 10_000}
+    );
+    for (let i = 0; i < 100 && !res; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    expect(res?.status).toBe(403);
+    expect(res?.json.error).toBe('account_inactive');
+    expect(await db.application.count()).toBe(0);
+    expect(await db.emailLog.count()).toBe(0);
+    expect((await db.job.findUniqueOrThrow({where: {id: jobA.id}, select: {applicationCount: true}})).applicationCount).toBe(0);
+  });
+
+  it('DATA-10: applies sent at the same moment as delete-account leave no application, email log row or queued name', async () => {
+    const co = await db.company.findFirstOrThrow({where: {slug: 'a-co'}, select: {id: true}});
+    const jobs = await Promise.all(Array.from({length: 12}, (_, i) => makeJob(co.id, `race-${i}`)));
+    const seeker = await applicant('racer@example.test', '198.51.100.44');
+    const results = await Promise.all([
+      seeker.post('/site-api/auth/delete-account', {password: 'a long test passphrase', confirm: 'DELETE'}),
+      ...jobs.map(j => apply(seeker, j.slug)),
+    ]);
+    expect(results[0]!.status).toBe(200);
+    expect(await db.user.count({where: {email: 'racer@example.test'}})).toBe(0);
+    expect(await db.application.count()).toBe(0);
+    expect(await db.emailLog.count({where: {to: 'racer@example.test'}})).toBe(0);
+    // No "new applicant" alert with their name is left waiting for a retry (no mail key here).
+    expect(await db.emailLog.count({where: {retryAt: {not: null}, templateKey: 'new-applicant'}})).toBe(0);
+    expect((await db.job.findMany({where: {id: {in: jobs.map(j => j.id)}}, select: {applicationCount: true}})).every(j => j.applicationCount === 0)).toBe(true);
+  });
+
+  it('PRIV-02: erasing a candidate stops the "new applicant" alerts waiting for a retry, with their name', async () => {
+    const seeker = await applicant('alert@example.test', '198.51.100.45');
+    expect((await apply(seeker, jobA.slug)).status).toBe(201);
+    // No mail key: the employer's alert waits for a retry, with the candidate's name kept for it.
+    const waiting = await db.emailLog.findFirstOrThrow({where: {templateKey: 'new-applicant'}, select: {id: true, retryAt: true, vars: true}});
+    expect(waiting.retryAt).not.toBeNull();
+    expect(waiting.vars).toMatchObject({applicantName: 'alert'});
+    const role = await db.role.findUniqueOrThrow({where: {slug: 'admin'}, select: {id: true}});
+    const p = await db.permission.upsert({where: {codename: 'site:privacy:manage'}, create: {codename: 'site:privacy:manage', title: 'Delete candidate data'}, update: {}, select: {id: true}});
+    await db.rolePermission.upsert({where: {roleId_permissionId: {roleId: role.id, permissionId: p.id}}, create: {roleId: role.id, permissionId: p.id}, update: {}});
+    expect((await admin.post('/site-api/manage/privacy/delete', {email: 'alert@example.test'})).status).toBe(200);
+    expect(await db.emailLog.findUniqueOrThrow({where: {id: waiting.id}, select: {retryAt: true, vars: true}})).toEqual({retryAt: null, vars: null});
+    const rows = await db.emailLog.findMany({select: {vars: true}});
+    expect(JSON.stringify(rows)).not.toContain('alert');
+  });
+
+  it('BIZ-03: suspending an employer takes its jobs and page off the board; reactivating brings them back', async () => {
+    const owner = await ownerSignedIn(app);
+    const guest = new Browser(app, '198.51.100.46');
+    const listed = async () => JSON.stringify((await guest.get('/site-api/jobs?q=job')).json).includes(jobA.slug);
+    expect(await listed()).toBe(true);
+    const id = await userId(OWNER_A);
+    expect((await owner.request('PATCH', `/site-api/admin/users/${id}`, {status: 'suspended'})).status).toBe(200);
+    expect(await listed()).toBe(false);
+    expect((await guest.get(`/site-api/jobs/${jobA.slug}`)).status).toBe(404);
+    expect((await guest.get('/site-api/companies/a-co')).status).toBe(404);
+    expect(await db.company.findUniqueOrThrow({where: {slug: 'a-co'}, select: {isBlocked: true, ownerSuspended: true}})).toEqual({isBlocked: true, ownerSuspended: true});
+    expect((await owner.request('PATCH', `/site-api/admin/users/${id}`, {status: 'active'})).status).toBe(200);
+    expect(await listed()).toBe(true);
+    expect((await guest.get(`/site-api/jobs/${jobA.slug}`)).status).toBe(200);
+    expect((await guest.get('/site-api/companies/a-co')).status).toBe(200);
+    // A company the admin blocked themselves stays blocked through a suspend and a reactivation.
+    await db.company.update({where: {slug: 'b-co'}, data: {isBlocked: true}});
+    const b = await userId(OWNER_B);
+    expect((await owner.request('PATCH', `/site-api/admin/users/${b}`, {status: 'suspended'})).status).toBe(200);
+    expect((await owner.request('PATCH', `/site-api/admin/users/${b}`, {status: 'active'})).status).toBe(200);
+    expect((await db.company.findUniqueOrThrow({where: {slug: 'b-co'}, select: {isBlocked: true}})).isBlocked).toBe(true);
+  });
+
+  it('PRIV-06: a deleted employer\'s company page is no longer public', async () => {
+    const guest = new Browser(app, '198.51.100.47');
+    expect((await guest.get('/site-api/companies/a-co')).status).toBe(200);
+    expect((await ownerA.post('/site-api/auth/delete-account', {password: 'a long test passphrase', confirm: 'DELETE'})).status).toBe(200);
+    expect((await guest.get('/site-api/companies/a-co')).status).toBe(404);
+    expect(await db.company.findUniqueOrThrow({where: {slug: 'a-co'}, select: {isBlocked: true, ownerUserId: true}})).toEqual({isBlocked: true, ownerUserId: null});
   });
 
   it('the privacy tool deletes the job seeker profile with its photo and CV; the account stays', async () => {

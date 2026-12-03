@@ -245,7 +245,7 @@ function PasswordSection({viewer}: {viewer: Viewer}) {
             <Field id="f-newPassword" label="New password" error={password.error('newPassword')}>
               <PasswordInput
                 {...password.field('newPassword')}
-                aria-describedby={`${password.field('newPassword')['aria-describedby']} f-newPassword-checks`}
+                aria-describedby="f-newPassword-checks"
                 autoComplete="new-password"
                 placeholder="At least 10 characters"
               />
@@ -260,7 +260,7 @@ function PasswordSection({viewer}: {viewer: Viewer}) {
             <Field id="f-confirm" label="Type it again" error={password.error('confirm')}>
               <PasswordInput
                 {...password.field('confirm')}
-                aria-describedby={`${password.field('confirm')['aria-describedby']} f-confirm-checks`}
+                aria-describedby={password.values.confirm || passwordTried ? 'f-confirm-checks' : undefined}
                 autoComplete="new-password"
                 placeholder="Repeat the new password"
               />

@@ -11,6 +11,7 @@ import {authEmailGuard} from './auth-email-guard';
 import {authSettings} from './auth-settings';
 import {signOutOthersOnTwoFactor} from './two-factor-signout';
 import {eraseOnAccountDelete} from './applicant-account-delete';
+import {syncCompaniesWithOwnerStatus} from './company-owner-status';
 import {refuseDemoWrites} from './demo-guard';
 import {refuseNulBytes} from './nul-guard';
 import {checkoutRoutes, membershipRoutes} from './routes/checkout';
@@ -121,6 +122,8 @@ export const app = new Hono()
   // Deleting an account deletes its job seeker profile, photo and CV (after the kit answers).
   .use('/auth/delete-account', eraseOnAccountDelete)
   .route('/auth', authRoutes(authSettings))
+  // Suspending an employer takes its company off the public board; reactivating brings it back (BIZ-03).
+  .use('/admin/users/:id', syncCompaniesWithOwnerStatus)
   .route('/admin', adminRoutes)
   .route('/site', siteRoutes)
   .route('/jobs', jobRoutes)

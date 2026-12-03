@@ -1,5 +1,6 @@
 import type {PrismaClient} from '../../generated/prisma/client';
 import {normalizeEmail} from '../../platform/auth';
+import {APPLICATION_KEY} from './email';
 import {deleteStoredFiles, handFilesToPurge} from './manage-shared';
 
 /**
@@ -19,6 +20,14 @@ export async function deleteApplications(db: PrismaClient, ids: number[]): Promi
     // Only the files nothing else uses (a profile CV stays while the profile has it).
     const files = await handFilesToPurge(tx as unknown as PrismaClient, apps.map(a => a.id), apps.flatMap(a => (a.resumeFileId ? [a.resumeFileId] : [])));
     const {count} = await tx.application.deleteMany({where: {id: {in: apps.map(a => a.id)}}});
+    // PRIV-02: an email about one of them still waiting for a retry (a "new applicant" alert with the
+    // person's name) is never sent, and its kept values go now. On the partial `retry_at` index.
+    const appIds = apps.map(a => String(a.id));
+    if (appIds.length) {
+      await tx.$executeRaw`
+        UPDATE "email_logs" SET "vars" = NULL, "retry_at" = NULL, "error" = 'Not sent: the application was erased.', "updated_at" = now()
+        WHERE "retry_at" IS NOT NULL AND "vars" ->> ${APPLICATION_KEY}::text = ANY(${appIds}::text[])`;
+    }
     const perJob = new Map<number, number>();
     for (const a of apps) perJob.set(a.jobId, (perJob.get(a.jobId) ?? 0) + 1);
     if (perJob.size) {
@@ -50,6 +59,35 @@ export async function eraseApplications(
     result.count += done.count;
     result.files.push(...done.files);
     if (batch.length < DELETE_BATCH) break;
+  }
+  return result;
+}
+
+/**
+ * CODE-03: applications sent from an account that no longer exists (`applicant_user_id` has no
+ * foreign key): the account-delete hook failed after the account went (a lost connection, the
+ * Worker stopped), or missed one. Run by the hourly purge, so deleting an account always erases its
+ * applications in the end, with the email log's rows to their addresses (unless an account uses that
+ * address now). Bounded batches on the `(applicant_user_id, id)` index; files go to the purge queue.
+ */
+export async function sweepOrphanApplications(db: PrismaClient, deadline: number): Promise<{files: string[]; count: number}> {
+  const result = {files: [] as string[], count: 0};
+  for (let round = 0; round < MAX_DELETE_ROUNDS && Date.now() < deadline; round++) {
+    const rows = await db.$queryRaw<{id: number; email: string}[]>`
+      SELECT a."id", a."email" FROM "applications" a
+      WHERE a."applicant_user_id" IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM "users" u WHERE u."id" = a."applicant_user_id")
+      ORDER BY a."applicant_user_id", a."id" LIMIT ${DELETE_BATCH}`;
+    if (!rows.length) break;
+    const addresses = [...new Set(rows.flatMap(r => normalizeEmail(r.email) ?? []))];
+    const inUse = addresses.length ? await db.user.findMany({where: {email: {in: addresses}}, select: {email: true}}) : [];
+    const taken = new Set(inUse.map(u => u.email.toLowerCase()));
+    const done = await deleteApplications(db, rows.map(r => r.id));
+    const free = addresses.filter(a => !taken.has(a));
+    if (free.length) await db.emailLog.deleteMany({where: {to: {in: free}}});
+    result.count += done.count;
+    result.files.push(...done.files);
+    if (rows.length < DELETE_BATCH) break;
   }
   return result;
 }

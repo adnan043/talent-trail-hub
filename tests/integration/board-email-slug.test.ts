@@ -44,6 +44,8 @@ describe.skipIf(!DATABASE_URL)('board emails + slugs (integration, real Postgres
   });
 
   it('OPS-02: without a mail service the email waits, and goes once the key is added', async () => {
+    // The employer's account (a retry is only sent to an account that still exists: CODE-05).
+    await db.user.create({data: {email: 'emp@example.com', passwordHash: 'x', name: 'Emp'}});
     await sendBoardEmail(db, REQ, {template: 'job-approved', to: 'emp@example.com', vars: {jobTitle: 'Designer', jobUrl: '/jobs/designer/'}});
     expect((await retryState())[0]).toMatchObject({status: 'skipped', attempts: 1});
     env.RESEND_API_KEY = 're_test_key';
@@ -62,6 +64,7 @@ describe.skipIf(!DATABASE_URL)('board emails + slugs (integration, real Postgres
         ? new Response(JSON.stringify({message: 'Domain not verified'}), {status: 403})
         : new Response(JSON.stringify({message: 'down'}), {status: 503})
     );
+    await db.user.create({data: {email: 'down@example.com', passwordHash: 'x', name: 'Down'}});
     await sendBoardEmail(db, REQ, {template: 'job-expired', to: 'forbidden@example.com', vars: {jobTitle: 'X'}});
     await sendBoardEmail(db, REQ, {template: 'job-expired', to: 'down@example.com', vars: {jobTitle: 'X'}});
     expect((await retryState()).map(r => r.retryAt === null)).toEqual([true, false]);
@@ -69,6 +72,28 @@ describe.skipIf(!DATABASE_URL)('board emails + slugs (integration, real Postgres
     const [, down] = await db.emailLog.findMany({orderBy: {id: 'asc'}, select: {status: true, attempts: true, retryAt: true, vars: true, error: true}});
     expect(down).toMatchObject({status: 'failed', attempts: 6, retryAt: null, vars: null});
     expect(down!.error).toContain('No more tries');
+  });
+
+  it('CODE-05: a waiting retry never reaches an account deleted meanwhile; its kept values go', async () => {
+    const employer = await db.user.create({data: {email: 'gone-emp@example.com', passwordHash: 'x', name: 'Emp'}});
+    const seeker = await db.user.create({data: {email: 'gone-seeker@example.com', passwordHash: 'x', name: 'Seeker'}});
+    // No mail service yet: all three wait for a retry.
+    await sendBoardEmail(db, REQ, {template: 'job-approved', to: employer.email, vars: {jobTitle: 'Designer'}});
+    await sendBoardEmail(db, REQ, {template: 'application-shortlisted', to: seeker.email, vars: {jobTitle: 'Designer'}, accountId: seeker.id});
+    // A candidate email with no account (an older guest application): still sent.
+    await sendBoardEmail(db, REQ, {template: 'application-rejected', to: 'guest@example.com', vars: {jobTitle: 'Designer'}});
+    expect((await retryState()).every(r => r.retryAt !== null)).toBe(true);
+    await db.user.deleteMany({where: {id: {in: [employer.id, seeker.id]}}});
+    env.RESEND_API_KEY = 're_test_key';
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({id: 'em_9'}), {status: 200}));
+    expect((await retryBoardEmails(db, REQ, later(11))).summary).toEqual({emailsResent: 1, emailsStillFailing: 0, emailsGivenUp: 2});
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(spy.mock.calls[0]![1]!.body)).to).toEqual(['guest@example.com']);
+    expect((await retryState()).map(r => ({retryAt: r.retryAt, vars: r.vars}))).toEqual([
+      {retryAt: null, vars: null},
+      {retryAt: null, vars: null},
+      {retryAt: null, vars: null},
+    ]);
   });
 
   it('logs skipped without a mail service, and calls nothing', async () => {

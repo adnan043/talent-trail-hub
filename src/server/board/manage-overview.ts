@@ -9,6 +9,7 @@ import {cachedBoardSettings} from './brand';
 import {cache} from '../../platform/cache';
 import {staffJobWhere} from './applicants';
 import {orderNumber} from './employer-notify';
+import {neverDelivered} from './employer-settle';
 
 /**
  * F19 overview numbers and the activity chart. Each is ONE aggregate `$queryRaw` (counted in the
@@ -95,14 +96,30 @@ export const manageOverviewRoutes = new Hono()
   }
 )
   // OPS-03: paid orders that never gave what was bought, until they are refunded. Never cached
-  // (it must show a new one at once); a partial index holds only the open ones.
+  // (it must show a new one at once). Two kinds, read in parallel and merged newest first:
+  // orders flagged when they were settled (a partial index holds only the open ones), and paid
+  // first posts whose job never went live and was rejected or closed (BIZ-02). A rejected one
+  // leaves the list by itself when its employer fixes it and it is approved.
   .get('/refunds', withViewer, requireAuth, requirePermission(PERMISSIONS.BOARD_REPORTS), withDb, async c => {
-    const rows = await c.var.db.listingOrder.findMany({
-      where: {refundNeededAt: {not: null}, status: 'paid'},
-      orderBy: [{refundNeededAt: 'desc'}, {id: 'desc'}],
-      take: REFUNDS_SHOWN + 1,
-      select: {id: true, kind: true, amountCents: true, currency: true, refundNeededAt: true, company: {select: {name: true}}, job: {select: {title: true}}},
-    });
+    const db = c.var.db;
+    const select = {id: true, kind: true, amountCents: true, currency: true, refundNeededAt: true, company: {select: {name: true}}, job: {select: {title: true, updatedAt: true}}} as const;
+    const [flagged, undelivered] = await Promise.all([
+      db.listingOrder.findMany({
+        where: {refundNeededAt: {not: null}, status: 'paid'},
+        orderBy: [{refundNeededAt: 'desc'}, {id: 'desc'}],
+        take: REFUNDS_SHOWN + 1,
+        select,
+      }),
+      db.listingOrder.findMany({
+        where: neverDelivered,
+        orderBy: {id: 'desc'},
+        take: REFUNDS_SHOWN + 1,
+        select,
+      }),
+    ]);
+    const rows = [...flagged, ...undelivered]
+      .map(o => ({...o, since: o.refundNeededAt ?? o.job?.updatedAt ?? new Date(0)}))
+      .sort((x, y) => y.since.getTime() - x.since.getTime() || y.id - x.id);
     const body: ManageRefunds = {
       items: rows.slice(0, REFUNDS_SHOWN).map(o => ({
         orderId: o.id,
@@ -112,7 +129,7 @@ export const manageOverviewRoutes = new Hono()
         jobTitle: o.job?.title ?? null,
         amountCents: o.amountCents,
         currency: o.currency,
-        flaggedAt: o.refundNeededAt!.toISOString(),
+        flaggedAt: o.since.toISOString(),
       })),
       more: rows.length > REFUNDS_SHOWN,
     };

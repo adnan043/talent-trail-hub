@@ -1,4 +1,4 @@
-import type {PrismaClient} from '../../generated/prisma/client';
+import type {Prisma, PrismaClient} from '../../generated/prisma/client';
 import {LIMITS} from '../../lib/board';
 import {audit} from '../../platform/auth';
 import {refreshActiveJobCount} from './employer';
@@ -48,11 +48,25 @@ async function closedByBoard(t: PrismaClient, jobId: number): Promise<boolean> {
 
 const REFUND_FLAG = 'listing_order.refund_needed';
 
-/** Whether this order was flagged for a refund: it was paid but never moved its job. */
-async function isFlagged(t: PrismaClient, orderId: number): Promise<boolean> {
-  const row = await t.listingOrder.findFirst({where: {id: orderId, refundNeededAt: {not: null}}, select: {id: true}});
-  return row !== null;
-}
+/**
+ * BIZ-02: a paid first post whose job never went live and is now off the board's path (rejected by
+ * a moderator, closed by its employer while in review, closed when its employer deleted the
+ * account). Nothing was delivered, so the board owes the money back, without any flag being set:
+ * it stops matching by itself once the job is fixed and approved (`publishedAt` set) or the order
+ * is refunded. A Prisma filter for `listing_orders`, used by the admin's list and the employer's billing.
+ */
+export const neverDelivered = {
+  status: 'paid',
+  kind: 'new',
+  amountCents: {gt: 0},
+  refundNeededAt: null,
+  job: {publishedAt: null, status: {in: ['rejected', 'closed']}},
+} satisfies Prisma.ListingOrderWhereInput;
+
+/** The same rule for one order already read with its job's `publishedAt` and `status`. */
+export const isNeverDelivered = (o: {status: string; kind: string; amountCents: number; refundNeededAt: Date | null; job: {publishedAt: Date | null; status: string} | null}) =>
+  o.status === 'paid' && o.kind === 'new' && o.amountCents > 0 && o.refundNeededAt === null &&
+  o.job !== null && o.job.publishedAt === null && (o.job.status === 'rejected' || o.job.status === 'closed');
 
 /**
  * Inside a transaction: flags the order once (`refund_needed_at`, listed on the admin's overview
@@ -209,40 +223,69 @@ export async function refundListingOrder(db: PrismaClient, checkoutId: string, r
     if (!count) return;
     const order = await t.listingOrder.findUniqueOrThrow({
       where: {checkoutId},
-      select: {id: true, jobId: true, companyId: true, kind: true, durationDays: true, refundNeededAt: true},
+      select: {id: true, jobId: true, companyId: true, kind: true, durationDays: true, includesFeatured: true, refundNeededAt: true},
     });
     // A flagged order never moved its job (a duplicate post, a renewal of a rejected job…): the
     // listing another order paid for stays up when this one is refunded, as the flag asked.
     if (!order.jobId || order.refundNeededAt) return;
-    if (order.kind === 'renew' && (await takeBackRenewal(t, order as typeof order & {jobId: number}, refundedAt))) return;
+    const jobOrder = order as typeof order & {jobId: number};
+    // The job's other paid orders: a first post refunded after a renewal was paid on top of it
+    // gives back only its own days, so the renewal's stay (DATA-13).
+    const others = await t.listingOrder.findMany({where: {jobId: order.jobId, status: 'paid', refundNeededAt: null, id: {not: order.id}}, select: {id: true, amountCents: true}, take: 20});
+    if ((order.kind === 'renew' || others.length) && (await takeBack(t, jobOrder, refundedAt))) return;
     await t.job.updateMany({where: {id: order.jobId, status: 'pending_review'}, data: {status: 'rejected', rejectionReason: 'Payment refunded'}});
     await t.job.updateMany({where: {id: order.jobId, status: 'published'}, data: {status: 'closed'}});
+    // Nothing of the listing is left: the other orders paid for it are owed back too.
+    for (const other of others) if (other.amountCents > 0) await flagInTransaction(t, other.id, 'the listing it extended was refunded and taken down');
     await refreshActiveJobCount(t, order.companyId);
   });
 }
 
 /**
- * A refunded renewal: its days come off the end of the listing (and off featuring past the new
- * end). Answers false when that would leave nothing (the renewal was the whole period: the caller
- * takes the job off the board). In review, the days left count from when the review began.
+ * A refunded order of a job that has more than this one period (a renewal, or a first post with a
+ * renewal on top): its days come off the end of the listing, and so do its featured days. The
+ * tier and duration fall back to the newest other paid order (CODE-01). Answers false when that
+ * would leave nothing: the caller takes the job off the board. In review, the days left count
+ * from when the review began.
  */
-async function takeBackRenewal(
+async function takeBack(
   t: PrismaClient,
-  order: {id: number; jobId: number; companyId: number; durationDays: number},
+  order: {id: number; jobId: number; companyId: number; durationDays: number; includesFeatured: boolean},
   refundedAt: Date
 ): Promise<boolean> {
   await t.$queryRaw`SELECT "id" FROM "jobs" WHERE "id" = ${order.jobId} FOR UPDATE`;
-  const job = await t.job.findUnique({
-    where: {id: order.jobId},
-    select: {status: true, expiresAt: true, featuredUntil: true, reviewSince: true},
-  });
+  const [job, previous] = await Promise.all([
+    t.job.findUnique({
+      where: {id: order.jobId},
+      select: {status: true, expiresAt: true, isFeatured: true, featuredUntil: true, reviewSince: true},
+    }),
+    t.listingOrder.findFirst({
+      where: {jobId: order.jobId, status: 'paid', refundNeededAt: null, id: {not: order.id}},
+      orderBy: {id: 'desc'},
+      select: {tierId: true, durationDays: true, includesFeatured: true},
+    }),
+  ]);
   if (!job?.expiresAt || (job.status !== 'published' && job.status !== 'pending_review')) return false;
   const now = new Date();
   const clock = job.status === 'pending_review' && job.reviewSince ? job.reviewSince : now;
   const expiresAt = new Date(job.expiresAt.getTime() - order.durationDays * DAY_MS);
   if (expiresAt <= clock) return false;
-  const featuredUntil = job.featuredUntil && job.featuredUntil > expiresAt ? expiresAt : job.featuredUntil;
-  await t.job.update({where: {id: order.jobId}, data: {expiresAt, featuredUntil}, select: {id: true}});
+  // The featured days this order bought come off too; never past the new end.
+  let featuredUntil = job.featuredUntil;
+  if (order.includesFeatured && featuredUntil) featuredUntil = new Date(featuredUntil.getTime() - order.durationDays * DAY_MS);
+  if (featuredUntil && featuredUntil > expiresAt) featuredUntil = expiresAt;
+  const featured = job.isFeatured && featuredUntil !== null && featuredUntil > clock;
+  await t.job.update({
+    where: {id: order.jobId},
+    data: {
+      expiresAt,
+      featuredUntil: featured ? featuredUntil : null,
+      isFeatured: featured,
+      expiryReminderSentAt: null,
+      ...(previous ? {tierId: previous.tierId, durationDays: previous.durationDays, listingFeatured: previous.includesFeatured} : {}),
+    },
+    select: {id: true},
+  });
   await audit(t, {
     actorUserId: null,
     action: 'listing_order.renewal_refunded',

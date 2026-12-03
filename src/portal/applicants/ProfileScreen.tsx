@@ -17,6 +17,7 @@ import {
   missingLabel,
 } from '../../lib/types-profile';
 import {RESUME_ACCEPT} from '../../lib/types-apply';
+import {markWelcomeApplicant} from '../../lib/welcome-mark';
 import {AUTH_RULES, type Rule} from '../../lib/rules';
 import {api, ApiError, read} from '../api';
 import {meQuery, twoFactorQuery} from '../queries';
@@ -93,7 +94,12 @@ export function Profile() {
           title={answer.data.kind === 'employer' ? 'This is a company account' : 'You have no job seeker profile yet'}
           action={
             answer.data.kind === 'employer' ? undefined : (
-              <Button onClick={() => void navigate({to: '/welcome', search: {as: 'applicant'}})}>Set up my profile</Button>
+              <Button
+                onClick={() => {
+                  markWelcomeApplicant();
+                  void navigate({to: '/welcome', search: {as: 'applicant'}});
+                }}
+              >Set up my profile</Button>
             )
           }>
           {answer.data.kind === 'employer' ? 'Company accounts post jobs. To apply for jobs, sign up with another email.' : 'Set it up once, then apply to any job with one click.'}
