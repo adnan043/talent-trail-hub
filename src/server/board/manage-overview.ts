@@ -1,13 +1,15 @@
 import {Hono, type MiddlewareHandler} from 'hono';
 import {validator} from 'hono/validator';
 
-import type {Bounded, ManageActivity, ManageOverview} from '../../lib/types-manage';
+import type {Bounded, ManageActivity, ManageOverview, ManageRefunds} from '../../lib/types-manage';
 import {requireAuth, requirePermission, withDb, withViewer} from '../../platform/guards';
 import {PERMISSIONS} from '../permissions';
 import {DAY_MS} from './manage-shared';
 import {cachedBoardSettings} from './brand';
 import {cache} from '../../platform/cache';
 import {staffScope} from './applicants';
+import {orderNumber} from './employer-notify';
+import {neverDelivered} from './employer-settle';
 
 /**
  * F19 overview numbers and the activity chart. Each is ONE aggregate `$queryRaw` (counted in the
@@ -16,6 +18,15 @@ import {staffScope} from './applicants';
  * couple of minutes old, and nothing per viewer is in them (the route checks the permission first).
  */
 const TOP_JOBS = 5;
+const REFUNDS_SHOWN = 10;
+
+/** `?after=<since ms>:<order id>`, the refunds list's keyset cursor (anything else: the first page). */
+const refundsQuery = validator('query', v => {
+  const m = typeof v.after === 'string' ? /^(\d{1,15}):(\d{1,10})$/.exec(v.after) : null;
+  const since = m ? new Date(Number(m[1])) : null;
+  const id = m ? Number(m[2]) : 0;
+  return {after: since && !Number.isNaN(since.getTime()) && id <= 2_147_483_647 ? {since, id} : null};
+});
 const REPORT_TTL = 120; // seconds; every admin write clears them (`forgetReportsAfterWrite`)
 const REPORT_PREFIX = 'report:';
 
@@ -92,6 +103,63 @@ export const manageOverviewRoutes = new Hono()
     return c.json(body);
   }
 )
+  // OPS-03: paid orders that never gave what was bought, until they are refunded. Never cached
+  // (it must show a new one at once). Two kinds, read in parallel and merged: orders flagged when
+  // they were settled (a partial index holds only the open ones), and paid first posts whose job
+  // never went live and was rejected or closed (BIZ-02). A rejected one leaves the list by itself
+  // when its employer fixes it and it is approved.
+  // API-17: OLDEST first (the employer waiting longest matters most), keyset paged over
+  // (since, order id). Each source reads its next page after the same cursor in the same order,
+  // so the first REFUNDS_SHOWN of the two merged are the true next page; an order is in one
+  // source only (flagged or not), so the cursor never skips or repeats one.
+  .get('/refunds', refundsQuery, withViewer, requireAuth, requirePermission(PERMISSIONS.BOARD_REPORTS), withDb, async c => {
+    const db = c.var.db;
+    const cursor = c.req.valid('query').after;
+    const select = {id: true, kind: true, amountCents: true, currency: true, refundNeededAt: true, company: {select: {name: true}}, job: {select: {title: true, updatedAt: true}}} as const;
+    const [flagged, undelivered] = await Promise.all([
+      db.listingOrder.findMany({
+        where: {
+          refundNeededAt: {not: null},
+          status: 'paid',
+          ...(cursor ? {OR: [{refundNeededAt: {gt: cursor.since}}, {refundNeededAt: cursor.since, id: {gt: cursor.id}}]} : {}),
+        },
+        orderBy: [{refundNeededAt: 'asc'}, {id: 'asc'}],
+        take: REFUNDS_SHOWN + 1,
+        select,
+      }),
+      db.listingOrder.findMany({
+        // Since when it is owed: the job's last change (its rejection or close).
+        where: cursor
+          ? {AND: [neverDelivered, {OR: [{job: {updatedAt: {gt: cursor.since}}}, {job: {updatedAt: cursor.since}, id: {gt: cursor.id}}]}]}
+          : neverDelivered,
+        orderBy: [{job: {updatedAt: 'asc'}}, {id: 'asc'}],
+        take: REFUNDS_SHOWN + 1,
+        select,
+      }),
+    ]);
+    const rows = [...flagged, ...undelivered]
+      .map(o => ({...o, since: o.refundNeededAt ?? o.job?.updatedAt ?? new Date(0)}))
+      .sort((x, y) => x.since.getTime() - y.since.getTime() || x.id - y.id);
+    const shown = rows.slice(0, REFUNDS_SHOWN);
+    const last = shown.at(-1);
+    const more = rows.length > REFUNDS_SHOWN;
+    const body: ManageRefunds = {
+      items: shown.map(o => ({
+        orderId: o.id,
+        number: orderNumber(o.id),
+        kind: o.kind === 'renew' ? 'renew' : 'new',
+        company: o.company.name,
+        jobTitle: o.job?.title ?? null,
+        amountCents: o.amountCents,
+        currency: o.currency,
+        flaggedAt: o.since.toISOString(),
+      })),
+      more,
+      // Left out on the last page.
+      ...(more && last ? {nextAfter: `${last.since.getTime()}:${last.id}`} : {}),
+    };
+    return c.json(body);
+  })
   .get('/activity', rangeQuery, withViewer, requireAuth, requirePermission(PERMISSIONS.BOARD_REPORTS), withDb, async c => {
     const db = c.var.db;
     const {range} = c.req.valid('query');

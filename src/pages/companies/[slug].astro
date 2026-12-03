@@ -213,65 +213,40 @@ const roleWord = (n: number) => (n === 1 ? 'open role' : 'open roles');
               <dl>
                 {company.location && (
                   <div>
-                    <span class="vc-glance-icon">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"></path><circle cx="12" cy="9.5" r="2.5"></circle></svg>
-                    </span>
-                    <div>
-                      <dt>Based in</dt>
-                      <dd>{company.location}</dd>
-                    </div>
+                    <dt><span class="vc-glance-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"></path><circle cx="12" cy="9.5" r="2.5"></circle></svg></span>Based in</dt>
+                    <dd>{company.location}</dd>
                   </div>
                 )}
                 <div>
-                  <span class="vc-glance-icon">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"></rect><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"></path></svg>
-                  </span>
-                  <div>
-                    <dt>Open roles</dt>
-                    <dd>
-                      <span class="vc-fig">{jobs.length}</span>
-                      {areas && ` · ${areas}`}
-                    </dd>
-                  </div>
+                  <dt><span class="vc-glance-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"></rect><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"></path></svg></span>Open roles</dt>
+                  <dd>
+                    <span class="vc-fig">{jobs.length}</span>
+                    {areas && ` · ${areas}`}
+                  </dd>
                 </div>
                 {waysToWork && (
                   <div>
-                    <span class="vc-glance-icon">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg>
-                    </span>
-                    <div>
-                      <dt>Ways to work</dt>
-                      <dd>{waysToWork}</dd>
-                    </div>
+                    <dt><span class="vc-glance-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg></span>Ways to work</dt>
+                    <dd>{waysToWork}</dd>
                   </div>
                 )}
                 {latest && (
                   <div>
-                    <span class="vc-glance-icon">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
-                    </span>
-                    <div>
-                      <dt>Latest role</dt>
-                      <dd>Posted {postedAgo(latest)}</dd>
-                    </div>
+                    <dt><span class="vc-glance-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg></span>Latest role</dt>
+                    <dd>Posted {postedAgo(latest)}</dd>
                   </div>
                 )}
                 {company.socials.length > 0 && (
                   <div>
-                    <span class="vc-glance-icon">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2"></path><path d="M15 7h2a5 5 0 1 1 0 10h-2"></path><path d="M8 12h8"></path></svg>
-                    </span>
-                    <div>
-                      <dt>Find them on</dt>
-                      <dd class="vc-socials">
-                        {company.socials.map(s => (
-                          <a href={s.url} target="_blank" rel="noopener noreferrer nofollow">
-                            {s.label}
-                            <span class="visually-hidden"> (opens in a new tab)</span>
-                          </a>
-                        ))}
-                      </dd>
-                    </div>
+                    <dt><span class="vc-glance-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2"></path><path d="M15 7h2a5 5 0 1 1 0 10h-2"></path><path d="M8 12h8"></path></svg></span>Find them on</dt>
+                    <dd class="vc-socials">
+                      {company.socials.map(s => (
+                        <a href={s.url} target="_blank" rel="noopener noreferrer nofollow">
+                          {s.label}
+                          <span class="visually-hidden"> (opens in a new tab)</span>
+                        </a>
+                      ))}
+                    </dd>
                   </div>
                 )}
               </dl>

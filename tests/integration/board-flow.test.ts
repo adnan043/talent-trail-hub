@@ -183,7 +183,8 @@ describe.skipIf(!DATABASE_URL)('board flow, Release 1 end to end (integration, r
     expect(again.status).toBe(409);
     expect(await db.application.count()).toBe(1);
 
-    // (5) Editing the live job sends it back to review; approval keeps its dates.
+    // (5) Editing the live job sends it back to review; approval keeps its dates, plus the time it
+    // waited in review (the listing's clock stops for the review, BIZ-01).
     const edited = await employer.request('PUT', `/site-api/employer/jobs/${jobId}`, {job: jobValues('Senior Backend Engineer')});
     expect(edited.status).toBe(200);
     expect(edited.json.reReview).toBe(true);
@@ -191,7 +192,9 @@ describe.skipIf(!DATABASE_URL)('board flow, Release 1 end to end (integration, r
     expect(slugs(await guest().get(LIST))).not.toContain(slug);
     await approve(jobId);
     const reapproved = await db.job.findUniqueOrThrow({where: {id: jobId}, select: {status: true, title: true, publishedAt: true, expiresAt: true}});
-    expect(reapproved).toEqual({status: 'published', title: 'Senior Backend Engineer', publishedAt: live.publishedAt, expiresAt: live.expiresAt});
+    expect(reapproved).toMatchObject({status: 'published', title: 'Senior Backend Engineer', publishedAt: live.publishedAt});
+    expect(reapproved.expiresAt!.getTime()).toBeGreaterThanOrEqual(live.expiresAt!.getTime());
+    expect(reapproved.expiresAt!.getTime() - live.expiresAt!.getTime()).toBeLessThan(30_000);
 
     // (6) Expiry, one minute after its date: expired and off the list; the 60-day job stays.
     const result = await runExpiry(db, 'https://shop.example.test/site-api/_platform/jobs', new Date(live.expiresAt!.getTime() + 60_000));

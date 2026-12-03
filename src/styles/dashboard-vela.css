@@ -1408,18 +1408,23 @@ body:has(.app-shell[data-skin='vela']) :is(.modal-foot, .drawer-foot) {
 }
 
 .vd-col:hover .vd-bar,
-.vd-col:focus-visible .vd-bar {
+.vd-col.is-on .vd-bar {
   fill: #4338ca;
 }
 
 .vd-col:hover .vd-bar-bg,
-.vd-col:focus-visible .vd-bar-bg {
+.vd-col.is-on .vd-bar-bg {
   fill: rgba(99, 102, 241, 0.06);
 }
 
 .vd-col {
   outline: 0;
   cursor: default;
+}
+
+.vd-plot svg:focus-visible {
+  outline: 2px solid var(--accent, #4338ca);
+  outline-offset: 2px;
 }
 
 .vd-tip {
@@ -1670,7 +1675,7 @@ a.vd-t:hover {
   font-size: 14px;
 }
 
-.vd-col:focus-visible .vd-bar {
+.vd-plot svg:focus-visible .vd-col.is-on .vd-bar {
   stroke: #4338ca;
   stroke-width: 2;
   vector-effect: non-scaling-stroke;

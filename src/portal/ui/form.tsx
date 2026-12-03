@@ -6,6 +6,8 @@ import {
   type ReactElement,
   type ReactNode,
   type SelectHTMLAttributes,
+  cloneElement,
+  isValidElement,
   useEffect,
   useId,
   useLayoutEffect,
@@ -56,7 +58,7 @@ export function Field({
         {label}
         {optional && <span className="muted"> (optional)</span>}
       </label>
-      {children}
+      {wireControl(children, id, hint, error)}
       {hint && !error && (
         <p className="field-hint" id={`${id}-hint`}>
           {hint}
@@ -69,6 +71,29 @@ export function Field({
       )}
     </div>
   );
+}
+
+type ControlProps = {id?: string; 'aria-describedby'?: string; 'aria-invalid'?: unknown};
+
+/**
+ * Lines the control up with its `Field` (audit UI-02): the label's `for`, the control's `id`, its
+ * `aria-describedby` (only the hint or error this Field really shows, plus any other ids the control
+ * names itself, such as password checks) and `aria-invalid`. `form.field(name)` names the control
+ * `f-<name>`, which need not be the Field's id (`f-deletePassword` around `field('password')`), so
+ * the Field's id wins. A child without an `id` (a wrapper) is left as it is.
+ */
+function wireControl(children: ReactElement, id: string, hint: ReactNode, error: string | undefined): ReactElement {
+  if (!isValidElement<ControlProps>(children) || children.props.id === undefined) return children;
+  const own = children.props.id;
+  const generated = new Set([`${own}-error`, `${own}-hint`, `${id}-error`, `${id}-hint`]);
+  const kept = (children.props['aria-describedby'] ?? '').split(/\s+/).filter(token => token && !generated.has(token));
+  const shown = error ? `${id}-error` : hint ? `${id}-hint` : null;
+  const describedBy = [...(shown ? [shown] : []), ...kept].join(' ') || undefined;
+  return cloneElement(children, {
+    id,
+    'aria-describedby': describedBy,
+    'aria-invalid': error ? true : children.props['aria-invalid'],
+  });
 }
 
 // -------------------------------------------------------------- passwords --
@@ -167,7 +192,8 @@ export function useForm<V extends Values>(initial: V, schema: Schema<V>) {
       onChange: (event: {target: {value: string}}) => set(name, event.target.value as V[typeof name]),
       onBlur: () => setTouched(current => ({...current, [name]: true})),
       'aria-invalid': error ? true : undefined,
-      'aria-describedby': error ? `${id}-error` : `${id}-hint`,
+      // Inside a `Field`, the Field points this at the hint or error it really shows.
+      'aria-describedby': error ? `${id}-error` : undefined,
     };
   };
 

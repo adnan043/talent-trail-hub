@@ -7,7 +7,7 @@ import type {EmployerJobDetail, EmployerJobRow, ListingAnswer} from '../../../li
 import {api, read} from '../../api';
 import {Badge, Button, buttonClass, Card, type Column, DataTable, EmptyState, LoadMore, Menu, Modal, Notice, PageHeader, RadioCards, StatusBadge, useConfirm, useToast} from '../../ui';
 import {STATUS_TONES} from '../status';
-import {confirmCheckout, openListingCheckout} from '../checkout';
+import {confirmCheckout, openListingCheckout, PAYING_NOTICE} from '../checkout';
 import {clearDraft, emptyDraft, loadDraft, saveDraft} from '../draft';
 import {employerOptionsQuery, myJobsQuery} from '../queries';
 import {GatewayChoice, tierSummary} from './post-job-steps';
@@ -217,7 +217,11 @@ function RenewDialog({job, onClose}: {job: EmployerJobRow; onClose: () => void})
         return onClose();
       }
       try {
-        await openListingCheckout(answer.checkout, () => setNotice('The payment was closed. Nothing was charged.'));
+        await openListingCheckout(
+          answer.checkout,
+          () => setNotice('The payment did not go through. Nothing was charged.'),
+          () => setNotice(PAYING_NOTICE)
+        );
       } catch (err) {
         setNotice(err instanceof Error ? err.message : 'The payment window could not be opened. Try again.');
       }

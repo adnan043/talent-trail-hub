@@ -7,7 +7,7 @@ import {readJobValues} from '../../lib/job-input';
 import type {EmployerReceipt} from '../../lib/types-employer';
 import {problem} from '../../platform/guards';
 import {BLOCKED, type EmployerEnv, refreshActiveJobCount} from './employer';
-import {effectiveStatus, findOwnJob, isEditable, jobData, RENEWABLE, setJobTags, listOwnJobs, toJobDetail, validateJob} from './employer-jobs';
+import {effectiveStatus, findOwnJob, hasPaidOrder, isEditable, jobData, RENEWABLE, setJobTags, listOwnJobs, toJobDetail, validateJob} from './employer-jobs';
 import {RENEW_AHEAD_MAX_DAYS} from './employer-settle';
 import {chooseTier, findOwnOrder, listOwnOrders, startListing, toOrderRow} from './employer-orders';
 import {submissionTarget} from './lifecycle';
@@ -80,7 +80,7 @@ export const employerJobRoutes = new Hono<Env>()
     if (!company || !job) return c.json(NOT_FOUND, 404);
     if (company.isBlocked) return c.json(BLOCKED, 403);
     const status = effectiveStatus(job);
-    if (!isEditable(status)) return c.json(problem('not_editable', 'This job can no longer be edited.'), 409);
+    if (!isEditable(status, hasPaidOrder(job))) return c.json(problem('not_editable', 'This job can no longer be edited.'), 409);
     // The settings from the database, never the Site Cache: they decide whether the edit skips review.
     // The job's own category stays valid although the admin hid it since (as the admin's edit does).
     const [checked, settings] = await Promise.all([validateJob(db, c.req.valid('json').job, job.categoryId), getBoardSettings(db)]);
@@ -102,10 +102,21 @@ export const employerJobRoutes = new Hono<Env>()
         SELECT "status", "expires_at" AS "expiresAt" FROM "jobs" WHERE "id" = ${job.id} FOR UPDATE`;
       if (!row) return null;
       const current = effectiveStatus(row);
-      if (!isEditable(current)) return null;
+      // A rejected job is resubmitted only while it is still paid for, read under the lock so a
+      // refund landing now is seen (BIZ-01).
+      const paid = current === 'rejected' ? (await t.listingOrder.count({where: {jobId: job.id, status: 'paid'}})) > 0 : false;
+      if (!isEditable(current, paid)) return null;
       const content = {...base, needsReview: !(target === 'published' && current === 'published')};
+      if (current === 'rejected') {
+        // Fixed after a rejection: always back to the moderator (whatever the board's mode), its
+        // listing clock still stopped where the review began (`reviewSince`, kept by the rejection).
+        await t.job.update({where: {id: job.id}, data: {...content, needsReview: true, status: 'pending_review', rejectionReason: null}, select: {id: true}});
+        await setJobTags(t, job.id, checked.columns.tags);
+        return true;
+      }
       const moved = current === 'published' && target === 'pending_review';
-      await t.job.update({where: {id: job.id}, data: moved ? {...content, status: 'pending_review'} : content, select: {id: true}});
+      // Off the board for review: its listing clock stops until the approval (BIZ-01).
+      await t.job.update({where: {id: job.id}, data: moved ? {...content, status: 'pending_review', reviewSince: new Date()} : content, select: {id: true}});
       await setJobTags(t, job.id, checked.columns.tags);
       return moved;
     });
@@ -154,9 +165,6 @@ export const employerJobRoutes = new Hono<Env>()
 
   .post('/jobs/:id/renew', renewBody, async c => {
     const db = c.var.db;
-    if (!(await userAttemptAllowed(db, 'post', c.var.viewer.id!, POSTS_PER_HOUR))) {
-      return c.json(problem('rate_limited', 'Too many jobs posted or renewed in the last hour. Try again later.'), 429);
-    }
     const company = c.var.employerCompany;
     const job = company ? await findOwnJob(db, company.id, Number(c.req.param('id'))) : null;
     if (!company || !job) return c.json(NOT_FOUND, 404);
@@ -176,6 +184,10 @@ export const employerJobRoutes = new Hono<Env>()
     if (left + chosen.tier.durationDays > RENEW_AHEAD_MAX_DAYS) {
       return c.json(problem('renewed_enough', `This job is already listed for ${Math.ceil(left)} more days. Renew it closer to its end date.`), 409);
     }
+    // Counted only now (API-02): a job that is not theirs, or a renewal refused above, uses up nothing.
+    if (!(await userAttemptAllowed(db, 'post', c.var.viewer.id!, POSTS_PER_HOUR))) {
+      return c.json(problem('rate_limited', 'Too many jobs posted or renewed in the last hour. Try again later.'), 429);
+    }
     const answer = await startListing(db, c.req.url, {
       companyId: company.id,
       viewer: c.var.viewer,
@@ -186,13 +198,10 @@ export const employerJobRoutes = new Hono<Env>()
       cancelPath: '/dashboard/employer/jobs',
       defer: work => after(c, `listing emails for job ${job.id}`, work),
     });
+    // One open renewal per job: `startListing` answers the open one again for the same listing
+    // option (two tabs, a retry, a second click while paying) and supersedes it only for another
+    // one, one request at a time, so two renewals at once never cancel each other.
     if ('problem' in answer) return c.json(problem(answer.problem.code, answer.problem.message), answer.problem.status);
-    // Once a new order exists, an earlier renewal checkout for this job is superseded (`failed`):
-    // only the newest one may extend it; a late payment of an old one is flagged for a refund by
-    // the payment hook. No new order (choose a way to pay, an error): the earlier one stays open.
-    if (answer.status !== 'choose') {
-      await db.listingOrder.updateMany({where: {jobId: job.id, kind: 'renew', status: 'pending', id: {not: answer.orderId}}, data: {status: 'failed'}});
-    }
     return c.json(answer);
   })
 

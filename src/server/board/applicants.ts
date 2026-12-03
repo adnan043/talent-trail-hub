@@ -211,10 +211,13 @@ export async function ownerInactive(db: PrismaClient, ownerUserId: number | null
 export async function notifyNewApplication(
   c: Context,
   db: PrismaClient,
-  {job, candidate, boardName, singleCompany, settings}: {
+  {job, candidate, boardName, singleCompany, settings, applicationId}: {
     singleCompany: boolean;
     job: {id: number; title: string; slug: string; company: {name: string; ownerUserId: number | null}};
-    candidate: {name: string; email: string};
+    /** `userId`: the candidate's account (a retry is dropped once it is deleted). */
+    candidate: {name: string; email: string; userId?: number | null};
+    /** The application these emails are about (a waiting retry is dropped when it is erased). */
+    applicationId?: number | null;
     boardName: string;
     settings?: Pick<BoardSettings, 'name' | 'boardMode' | 'ownerCompanyId'>;
   }
@@ -242,6 +245,8 @@ export async function notifyNewApplication(
         template: 'application-confirmation',
         to: candidate.email,
         vars: {boardName, applicantName: candidate.name, jobTitle: job.title, companyName: job.company.name, jobUrl: `${origin}/jobs/${job.slug}/`},
+        accountId: candidate.userId ?? null,
+        applicationId: applicationId ?? null,
       },
       settings
     ),
@@ -249,7 +254,12 @@ export async function notifyNewApplication(
       const applicantsUrl = owner ? `${origin}/dashboard/employer/jobs/${job.id}/applicants` : `${origin}/dashboard/manage/admin-jobs/applicants?job=${job.id}`;
       return Promise.allSettled(
         to.map(address =>
-          sendBoardEmail(db, requestUrl, {template: 'new-applicant', to: address, vars: {boardName, jobTitle: job.title, applicantName: candidate.name, applicantsUrl}}, settings)
+          sendBoardEmail(
+            db,
+            requestUrl,
+            {template: 'new-applicant', to: address, vars: {boardName, jobTitle: job.title, applicantName: candidate.name, applicantsUrl}, applicationId: applicationId ?? null},
+            settings
+          )
         )
       );
     }),

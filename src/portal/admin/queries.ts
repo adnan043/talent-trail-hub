@@ -15,6 +15,7 @@ import type {
   EmailLogStatus,
   ManageActivity,
   ManageOverview,
+  ManageRefunds,
   ModerationDetail,
   ModerationQueue,
 } from '../../lib/types-manage';
@@ -29,6 +30,14 @@ const m = api.manage;
 export const overviewQuery = queryOptions({
   queryKey: ['manage', 'overview'],
   queryFn: () => read<ManageOverview>(m.overview.$get()),
+});
+
+/** Refunds to make, the longest-waiting first; "Load more" brings the next 10 (API-17). */
+export const refundsQuery = infiniteQueryOptions({
+  queryKey: ['manage', 'overview', 'refunds'],
+  initialPageParam: undefined as string | undefined,
+  queryFn: ({pageParam}) => read<ManageRefunds>(m.overview.refunds.$get({query: {after: pageParam ?? ''}})),
+  getNextPageParam: last => last.nextAfter ?? undefined,
 });
 
 export const activityQuery = (range: ActivityRange) =>

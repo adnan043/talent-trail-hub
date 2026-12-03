@@ -42,7 +42,7 @@ export function CommandSearch({screens}: {screens: SearchScreen[]}) {
   }, []);
   return (
     <>
-      <button type="button" className="app-cmd" aria-label="Search jobs and screens" aria-keyshortcuts={isMac ? 'Meta+K' : 'Control+K'} onClick={() => setOpen(true)}>
+      <button type="button" className="app-cmd" aria-keyshortcuts={isMac ? 'Meta+K' : 'Control+K'} onClick={() => setOpen(true)}>
         <Icon name="search" size={16} />
         <span>Search jobs and screens</span>
         <kbd>{isMac ? '⌘K' : 'Ctrl K'}</kbd>

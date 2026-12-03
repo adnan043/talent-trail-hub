@@ -4,9 +4,9 @@ import {useLayoutEffect, useRef, useState} from 'react';
 
 import type {ActivityRange, ManageActivity} from '../../lib/types-manage';
 import {useMe} from '../shared';
-import {buttonClass, Card, DataTable, EmptyState, ErrorNote, Icon, initials, LoadingBlock, Menu, PageHeader, SegmentedControl, Stat, type Column} from '../ui';
+import {buttonClass, Card, DataTable, EmptyState, ErrorNote, Icon, initials, LoadingBlock, LoadMore, Menu, PageHeader, SegmentedControl, Stat, type Column} from '../ui';
 import {bounded, money} from './format';
-import {activityQuery, moderationQuery, overviewQuery} from './queries';
+import {activityQuery, moderationQuery, overviewQuery, refundsQuery} from './queries';
 
 /**
  * The board admin's dashboard (`/`), Vela design: six tiles, applications per day as a bar
@@ -58,7 +58,7 @@ export function AdminDashboard() {
             <Menu
               field
               align="end"
-              label="Time range"
+              label={`${RANGES.find(item => item.value === range)?.label ?? 'Range'}, time range`}
               trigger={RANGES.find(item => item.value === range)?.label}
               items={RANGES.map(item => ({label: item.label, checked: item.value === range, onSelect: () => setRange(item.value)}))}
             />
@@ -110,6 +110,8 @@ export function AdminDashboard() {
         />
         <Stat label="Companies" icon="building" value={bounded(o?.companies)} hint="On the board" />
       </div>
+
+      <RefundsCard />
 
       <Card
         title={monthly ? 'Applications per month' : 'Applications per day'}
@@ -230,6 +232,7 @@ function ActivityChart({rows, label}: {rows: Row[]; label: (period: string, shor
     tip.current.style.top = `${plot.current.clientHeight - Math.max(h, 2)}px`;
   }, [hover, rows, count, top]);
 
+  const describe = (row: Row) => `${label(row.period)}: ${plural(row.applications, 'application')}, ${plural(row.jobsPublished, 'job')} published`;
   const summary = peak
     ? `Bar chart of applications from ${label(rows[0]!.period, true)} to ${label(rows[rows.length - 1]!.period, true)}. Peak of ${peak.applications} on ${label(peak.period, true)}.`
     : 'No activity in this period.';
@@ -243,27 +246,44 @@ function ActivityChart({rows, label}: {rows: Row[]; label: (period: string, shor
           ))}
         </div>
         <div className="vd-plot" ref={plot} onMouseLeave={() => setHover(null)}>
-          <svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label={summary}>
+          {/* One tab stop (audit UI-12): the arrow keys move along the bars, and the bar read out below. */}
+          <svg
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label={rows.length ? `${summary} Use the left and right arrow keys to read each day.` : summary}
+            tabIndex={rows.length ? 0 : undefined}
+            onKeyDown={event => {
+              if (!rows.length) return;
+              const last = rows.length - 1;
+              const at = hover ?? -1;
+              const to =
+                event.key === 'ArrowRight' ? Math.min(last, at + 1)
+                : event.key === 'ArrowLeft' ? (at < 0 ? last : Math.max(0, at - 1))
+                : event.key === 'Home' ? 0
+                : event.key === 'End' ? last
+                : null;
+              if (to === null) return;
+              event.preventDefault();
+              setHover(to);
+            }}
+            onBlur={() => setHover(null)}>
             {[25, 50, 75, 100].map(p => (
               <line key={p} className="vd-grid" x1="0" x2="100" y1={100 - p} y2={100 - p} />
             ))}
             {rows.map((row, i) => {
               const h = Math.max((row.applications / top) * 100, 0.6);
               return (
-                <g
-                  key={row.period}
-                  className="vd-col"
-                  tabIndex={0}
-                  aria-label={`${label(row.period)}: ${plural(row.applications, 'application')}, ${plural(row.jobsPublished, 'job')} published`}
-                  onMouseEnter={() => setHover(i)}
-                  onFocus={() => setHover(i)}
-                  onBlur={() => setHover(null)}>
+                <g key={row.period} className={hover === i ? 'vd-col is-on' : 'vd-col'} onMouseEnter={() => setHover(i)}>
                   <rect className="vd-bar-bg" x={i * slot + 0.1} y="0" width={slot - 0.2} height="100" rx="0.6" />
                   <rect className="vd-bar" x={i * slot + (slot - bar) / 2} y={100 - h} width={bar} height={h} rx="0.5" />
                 </g>
               );
             })}
           </svg>
+          <p className="visually-hidden" aria-live="polite">
+            {hover !== null && rows[hover] ? describe(rows[hover]) : ''}
+          </p>
           {hover !== null && rows[hover] && (
             <div className="vd-tip" ref={tip} aria-hidden="true">
               <small>{label(rows[hover].period)}</small>
@@ -327,6 +347,45 @@ function ActivityTable({rows, label, currency}: {rows: Row[]; label: (period: st
 }
 
 const daysSince = (iso: string) => Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000));
+/**
+ * OPS-03: paid orders that never gave what was bought (a second payment for one listing, a late
+ * payment, a renewal past the limit…). Shown only while there are some; each leaves the list when
+ * its refund comes back from the platform. The longest-waiting first, 10 at a time (API-17).
+ */
+function RefundsCard() {
+  const refunds = useInfiniteQuery(refundsQuery);
+  const items = refunds.data?.pages.flatMap(p => p.items) ?? [];
+  if (refunds.error && !items.length) return <ErrorNote error={refunds.error} />;
+  if (!items.length) return null;
+  return (
+    <Card
+      title="Refunds to make"
+      description="These orders were paid but could not be used, the longest-waiting first. Refund each one in the platform dashboard; it leaves this list once refunded."
+      actions={<span className="vd-count">{`${items.length}${refunds.hasNextPage ? '+' : ''}`}</span>}>
+      <ul className="vd-list">
+        {items.map(item => (
+          <li key={item.orderId}>
+            <span className="vd-co" aria-hidden="true">
+              {initials(item.company) || '·'}
+            </span>
+            <span className="vd-cell">
+              <span className="vd-t">
+                {money(item.amountCents, item.currency)} · {item.number}
+              </span>
+              <span className="vd-s">
+                {item.company} · {item.jobTitle ?? 'Job listing'}
+                {item.kind === 'renew' ? ' (renewal)' : ''} · {daysWord(daysSince(item.flaggedAt))}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ul>
+      {refunds.error ? <ErrorNote error={refunds.error} /> : null}
+      <LoadMore query={refunds} />
+    </Card>
+  );
+}
+
 const daysWord = (d: number) => (d === 0 ? 'today' : d === 1 ? '1 day' : `${d} days`);
 
 /** The first jobs of the review queue (shared cache with the nav badge and Moderation). */

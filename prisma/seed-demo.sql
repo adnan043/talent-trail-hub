@@ -1,32 +1,34 @@
 -- Demo data for the LOCAL / Preview database: makes the board look like a live site.
 -- Run: npx prisma db execute --file prisma/seed-demo.sql   (after `npx prisma db seed`).
 -- Idempotent (skips rows that exist). Every board row has is_seed = true. Dates are relative to
--- now(). Fake people use example.com; the three demo accounts use @gmail.com.
---   admin@gmail.com      role admin    (the real owner account is made by the platform)
---   company@gmail.com    role member, owns the company "Harbor & Pine"
---   applicant@gmail.com  role member, a job seeker with a profile and four applications
---                        (no photo or CV: files cannot be seeded, so upload them to apply)
+-- now(). Every address is at example.com (reserved, RFC 2606: no one can receive its mail, so no
+-- one can ask for a sign-in code to these accounts; SEC-05). A database seeded before used
+-- @gmail.com for the three demo accounts: those rows stay until you change or delete them.
+--   admin@example.com      role admin    (the real owner account is made by the platform)
+--   company@example.com    role member, owns the company "Harbor & Pine"
+--   applicant@example.com  role member, a job seeker with a profile and four applications
+--                          (no photo or CV: files cannot be seeded, so upload them to apply)
 --   No password: this repository is public, so a password written here would let anyone into
 --   every database this file is run on. Set one with "Forgot password" (locally the code is
 --   printed in the terminal), or `npm run platform -- dev-admin <email>` for a local admin.
 BEGIN;
 
 INSERT INTO "users" ("email","password_hash","name","status","email_verified_at","last_login_at","updated_at")
-VALUES ('admin@gmail.com', '!', 'Board Admin', 'active', now() - interval '40 days', now() - interval '0 days', now())
+VALUES ('admin@example.com', '!', 'Board Admin', 'active', now() - interval '40 days', now() - interval '0 days', now())
 ON CONFLICT ("email") DO NOTHING;
 INSERT INTO "user_roles" ("user_id","role_id")
-SELECT u."id", r."id" FROM "users" u, "roles" r WHERE u."email" = 'admin@gmail.com' AND r."slug" = 'admin'
+SELECT u."id", r."id" FROM "users" u, "roles" r WHERE u."email" = 'admin@example.com' AND r."slug" = 'admin'
 ON CONFLICT DO NOTHING;
 
 INSERT INTO "users" ("email","password_hash","name","status","email_verified_at","last_login_at","updated_at")
-VALUES ('company@gmail.com', '!', 'Elena Fischer', 'active', now() - interval '40 days', now() - interval '1 days', now())
+VALUES ('company@example.com', '!', 'Elena Fischer', 'active', now() - interval '40 days', now() - interval '1 days', now())
 ON CONFLICT ("email") DO NOTHING;
 INSERT INTO "user_roles" ("user_id","role_id")
-SELECT u."id", r."id" FROM "users" u, "roles" r WHERE u."email" = 'company@gmail.com' AND r."slug" = 'member'
+SELECT u."id", r."id" FROM "users" u, "roles" r WHERE u."email" = 'company@example.com' AND r."slug" = 'member'
 ON CONFLICT DO NOTHING;
 
 INSERT INTO "companies" ("name","slug","website","location","about_html","source","owner_user_id","is_trusted","is_seed","updated_at")
-SELECT 'Harbor & Pine','harbor-pine','https://harborpine.example','Portland, USA','<p>Harbor &amp; Pine is a design-led outdoor gear brand. We make packs and apparel built to last and ship worldwide.</p>','employer',(SELECT "id" FROM "users" WHERE "email"='company@gmail.com'),true,true,now()
+SELECT 'Harbor & Pine','harbor-pine','https://harborpine.example','Portland, USA','<p>Harbor &amp; Pine is a design-led outdoor gear brand. We make packs and apparel built to last and ship worldwide.</p>','employer',(SELECT "id" FROM "users" WHERE "email"='company@example.com'),true,true,now()
 WHERE NOT EXISTS (SELECT 1 FROM "companies" c WHERE c."slug"='harbor-pine');
 INSERT INTO "companies" ("name","slug","website","location","about_html","source","owner_user_id","is_trusted","is_seed","updated_at")
 SELECT 'Orbit Health','orbit-health','https://orbithealth.example','Boston, USA','<p>Orbit Health helps hospitals follow up with patients after discharge using simple text-message programs.</p>','admin',NULL,true,true,now()
@@ -558,7 +560,7 @@ WHERE NOT EXISTS (SELECT 1 FROM "applications" a WHERE a."job_id"=j."id" AND a."
 INSERT INTO "listing_orders" ("checkout_id","company_id","user_id","job_id","tier_id","kind","status","price_key","amount_cents","currency","tier_name","duration_days","includes_featured","paid_at","updated_at","created_at")
 SELECT 'pcs_demo_' || j."slug", c."id", u."id", j."id", t."id", 'new', 'paid', t."price_key", t."price_cents", t."currency", t."name", t."duration_days", t."includes_featured", j."published_at", now(), j."published_at"
 FROM "jobs" j JOIN "companies" c ON c."id"=j."company_id" AND c."slug"='harbor-pine'
-JOIN "users" u ON u."email"='company@gmail.com'
+JOIN "users" u ON u."email"='company@example.com'
 JOIN "listing_tiers" t ON t."name" = CASE WHEN j."is_featured" THEN 'Featured' ELSE 'Standard' END
 WHERE j."status" IN ('published','expired') AND NOT EXISTS (SELECT 1 FROM "listing_orders" o WHERE o."checkout_id"='pcs_demo_' || j."slug");
 
@@ -566,21 +568,21 @@ INSERT INTO "email_logs" ("template_key","to_address","status","error","created_
 
 -- The demo job seeker: a profile, and applications in each status the employer can set.
 INSERT INTO "users" ("email","password_hash","name","status","email_verified_at","last_login_at","updated_at")
-VALUES ('applicant@gmail.com', '!', 'Rahim Uddin', 'active', now() - interval '20 days', now() - interval '1 days', now())
+VALUES ('applicant@example.com', '!', 'Rahim Uddin', 'active', now() - interval '20 days', now() - interval '1 days', now())
 ON CONFLICT ("email") DO NOTHING;
 INSERT INTO "user_roles" ("user_id","role_id")
-SELECT u."id", r."id" FROM "users" u, "roles" r WHERE u."email" = 'applicant@gmail.com' AND r."slug" = 'member'
+SELECT u."id", r."id" FROM "users" u, "roles" r WHERE u."email" = 'applicant@example.com' AND r."slug" = 'member'
 ON CONFLICT DO NOTHING;
 INSERT INTO "applicant_profiles" ("user_id","phone","date_of_birth","gender","present_address","headline","career_summary","experience_years","expected_salary","degree","institute","passing_year","skills","profile_url","updated_at")
 SELECT u."id",'+880 1700 000000','1996-04-12','male','Mirpur 10, Dhaka 1216','Frontend developer','Frontend developer with four years of React and TypeScript, building accessible dashboards for SaaS products.',4,'BDT 90,000 a month','BSc in Computer Science and Engineering','University of Dhaka',2019,'React, TypeScript, CSS, Figma, Accessibility','https://www.linkedin.com/in/example',now()
-FROM "users" u WHERE u."email"='applicant@gmail.com'
+FROM "users" u WHERE u."email"='applicant@example.com'
 ON CONFLICT ("user_id") DO NOTHING;
 INSERT INTO "applications" ("job_id","applicant_user_id","name","email","phone","cover_note","status","consent_at","consent_text","is_seed","created_at","updated_at")
-SELECT j."id",u."id",'Rahim Uddin','applicant@gmail.com','+880 1700 000000',v.note,v.status,now() - make_interval(hours => v.h),'I agree that the employer may see my profile, photo and resume to consider me for this job. The employer can no longer get my resume 180 days after I apply.',true,now() - make_interval(hours => v.h),now()
+SELECT j."id",u."id",'Rahim Uddin','applicant@example.com','+880 1700 000000',v.note,v.status,now() - make_interval(hours => v.h),'I agree that the employer may see my profile, photo and resume to consider me for this job. The employer can no longer get my resume 180 days after I apply.',true,now() - make_interval(hours => v.h),now()
 FROM (VALUES ('frontend-engineer-education-cedar-co','approved',200,'I build accessible React interfaces and would love to work on education.'),('senior-full-stack-engineer-kestrel-logistics','shortlisted',90,NULL),('shopify-developer-harbor-pine','new',20,'I have shipped two Shopify themes in TypeScript.'),('design-systems-designer-quillstack','rejected',300,NULL)) AS v(job,status,h,note)
 JOIN "jobs" j ON j."slug"=v.job
-JOIN "users" u ON u."email"='applicant@gmail.com'
-WHERE NOT EXISTS (SELECT 1 FROM "applications" a WHERE a."job_id"=j."id" AND a."email"='applicant@gmail.com');
+JOIN "users" u ON u."email"='applicant@example.com'
+WHERE NOT EXISTS (SELECT 1 FROM "applications" a WHERE a."job_id"=j."id" AND a."email"='applicant@example.com');
 
 -- Sales and Customer Support (the more_categories migration): two demo jobs each.
 INSERT INTO "jobs" ("company_id","category_id","title","slug","description_html","description_md","employment_type","workplace_type","location_city","location_region","location_country","applicant_countries","salary_min_cents","salary_max_cents","salary_currency","salary_period","apply_method","status","rejection_reason","source","is_featured","featured_until","published_at","expires_at","duration_days","listing_featured","view_count","apply_click_count","needs_review","is_seed","updated_at","created_at")

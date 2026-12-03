@@ -465,6 +465,8 @@ model Company {
   socials     Json?    @db.JsonB
   isTrusted   Boolean  @default(false) @map("is_trusted")
   isBlocked   Boolean  @default(false) @map("is_blocked")
+  /// Blocked because the owner's account is suspended (BIZ-03): reactivating it unblocks the company.
+  ownerSuspended Boolean @default(false) @map("owner_suspended")
   /// `employer`, `admin` or `import`.
   source      String   @default("employer") @db.VarChar(10)
   /// Kept on write (published, unexpired jobs): the companies directory lists > 0.
@@ -553,6 +555,10 @@ model Job {
   /// never put live by a renew, relist or extend (only by moderation, or by `auto` mode).
   needsReview        Boolean   @default(false) @map("needs_review")
   expiryReminderSentAt DateTime? @map("expiry_reminder_sent_at") @db.Timestamptz(3)
+  /// When the job last went into review with its listing dates already set (an employer edit of a
+  /// live job, a renewal, the admin's extend): the clock stops here and approval gives back the
+  /// days left (src/server/board/manage-moderation.ts). Cleared when the review ends.
+  reviewSince          DateTime? @map("review_since") @db.Timestamptz(3)
   /// The user (`users.id`) who created it. No foreign key: a job outlives its poster.
   createdBy          Int?      @map("created_by")
   isSeed             Boolean   @default(false) @map("is_seed")
@@ -792,6 +798,9 @@ model ListingOrder {
   receiptUrl       String?   @map("receipt_url") @db.VarChar(500)
   paidAt           DateTime? @map("paid_at") @db.Timestamptz(3)
   refundedAt       DateTime? @map("refunded_at") @db.Timestamptz(3)
+  /// Paid but never gave what was bought (src/server/board/employer-settle.ts): a refund the admin
+  /// still has to make while `status` is `paid`. Listed on the overview (partial index in SQL).
+  refundNeededAt   DateTime? @map("refund_needed_at") @db.Timestamptz(3)
   createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -815,6 +824,12 @@ model EmailLog {
   /// `sent`, `failed` or `skipped` (no mail service set up).
   status      String   @db.VarChar(8)
   error       String?  @db.VarChar(500)
+  /// OPS-02: a send that failed for a reason that may pass (the mail service down or slow, no key yet)
+  /// is tried again by `board-email-retry` (src/server/board/email.ts). `vars`: the template's values,
+  /// kept only while a retry waits; `retryAt`: when the next try is due (null: no more tries).
+  vars        Json?
+  attempts    Int      @default(1)
+  retryAt     DateTime? @map("retry_at") @db.Timestamptz(3)
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
