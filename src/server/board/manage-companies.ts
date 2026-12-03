@@ -42,12 +42,23 @@ export const manageCompanyRoutes = new Hono()
     if (!id) return c.json(noCompany, 404);
     const db = c.var.db;
     const on = c.req.valid('json').blocked;
-    const company = await db.company.findUnique({where: {id}, select});
+    const company = await db.company.findUnique({where: {id}, select: {...select, ownerUserId: true}});
     if (!company) return c.json(noCompany, 404);
     if (on) {
       const settings = await getBoardSettings(db);
       if (settings.ownerCompanyId === id) {
         return c.json(problem('owner_company', 'This company runs the board. Choose another owner company in the board settings first.'), 409);
+      }
+    }
+    if (!on) {
+      // SEC-01 (audit 3): a company blocked because its owner's account is suspended stays off the
+      // board until the account is reactivated (Users), whoever asks: unblocking it here would put
+      // the suspended employer's ads back while every application to them is refused.
+      const suspended = company.ownerUserId
+        ? await db.user.findFirst({where: {id: company.ownerUserId, status: 'suspended'}, select: {id: true}})
+        : null;
+      if (suspended) {
+        return c.json(problem('owner_suspended', "This company's employer account is suspended. Reactivate the account in Users to bring the company back."), 409);
       }
     }
     if (company.isBlocked === on) {

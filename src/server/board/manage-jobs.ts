@@ -15,6 +15,7 @@ import {manageJobEditRoutes} from './manage-job-edit';
 import {actionsFor, actorOf, asObject, DAY_MS, effectiveStatus, deleteStoredFiles, handFilesToPurge, idParam, invalid, isFeaturedNow, notFound, refreshActiveJobCount} from './manage-shared';
 import {runExpiry} from './tasks';
 import {after} from './after';
+import {alertFlagged, flagOrdersOfDeletedJob} from './employer-settle';
 import {notifyReviewers} from './review';
 
 /**
@@ -269,15 +270,20 @@ export const manageJobRoutes = new Hono()
     // The job row LOCKED, then any application saved since the last batch (it passed the board's
     // check just before the close) hands its file to the purge before the cascade removes it; an
     // application being saved now waits for the lock and then fails (its job is gone).
-    await db.$transaction(async tx => {
+    const flagged = await db.$transaction(async tx => {
       const t = tx as unknown as PrismaClient;
       await t.$queryRaw`SELECT 1 FROM "jobs" WHERE "id" = ${id} FOR UPDATE`;
       const late = await t.application.findMany({where: {jobId: id}, select: {id: true, resumeFileId: true}, take: DELETE_BATCH});
       await handFilesToPurge(t, late.map(a => a.id), late.flatMap(a => (a.resumeFileId ? [a.resumeFileId] : [])));
       applications += late.length;
+      // BIZ-02 (audit 3): a paid first post that never went live is owed back; flagged while the
+      // order still knows its job (it keeps no job once the row goes).
+      const owed = await flagOrdersOfDeletedJob(t, id);
       await t.job.delete({where: {id}, select: {id: true}});
+      return owed;
     });
-    await audit(db, {...(await actorOf(c)), action: 'job_deleted', target: ['job', id], meta: {applications}});
+    await audit(db, {...(await actorOf(c)), action: 'job_deleted', target: ['job', id], meta: {applications, refundsFlagged: flagged.length}});
+    await alertFlagged(db, flagged, c.req.url);
     await refreshActiveJobCount(db, job.companyId);
     if (filesLeft) console.warn(`job ${id} deleted: ${filesLeft} resume files left for the nightly purge`);
     return c.json({ok: true, filesLeft});

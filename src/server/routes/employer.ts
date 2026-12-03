@@ -258,10 +258,11 @@ export const employerRoutes = new Hono<Env>()
       ? await db.job.findFirst({where: {id: input.jobId, companyId: company.id, status: {in: ['draft', 'pending_payment']}}, select: {id: true}})
       : null;
     // Its job was paid for since (a slow payment event, another tab): never a second job and a
-    // second checkout for the same post. A job closed while still unpaid has no paid order: posted anew.
+    // second checkout for the same post. A job closed while still unpaid has no paid order: posted anew,
+    // also when its old checkout was paid late (flagged for a refund, DATA-01: owed back, not paid for).
     if (input.jobId && !reuse) {
       const paid = await db.listingOrder.findFirst({
-        where: {jobId: input.jobId, companyId: company.id, kind: 'new', status: {in: ['paid', 'refunded']}},
+        where: {jobId: input.jobId, companyId: company.id, kind: 'new', status: {in: ['paid', 'refunded']}, refundNeededAt: null},
         select: {id: true},
       });
       if (paid) return c.json({...problem('already_paid', 'This job was paid for a moment ago. Open your jobs to see it.'), jobId: input.jobId}, 409);

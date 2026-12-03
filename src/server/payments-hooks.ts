@@ -1,4 +1,4 @@
-import {flagForRefund, refundListingOrder, settleListingOrder} from './board/employer-settle';
+import {flagLatePayment, refundListingOrder, settleListingOrder} from './board/employer-settle';
 import {forgetPublicLists} from './board/public-cache';
 import {config} from '../platform/config';
 import {getDb} from '../platform/db';
@@ -105,8 +105,9 @@ export async function settleListingCheckout(checkout: Checkout): Promise<void> {
   });
   if (!order || order.status === 'paid' || order.status === 'refunded') return;
   if (order.status === 'failed') {
-    // Superseded (the employer started another checkout for the job) or failed earlier, then paid.
-    await flagForRefund(db, order.id, 'a superseded or failed checkout was paid');
+    // Superseded (the employer started another checkout for the job) or failed earlier, then paid:
+    // paid from now on, and flagged for a refund (DATA-01, audit 3).
+    await flagLatePayment(db, order.id, {amountCents: checkout.amountCents, currency: checkout.currency, paidAt: dateOf(checkout.paidAt)});
     return;
   }
   if (order.priceKey && order.priceKey !== checkout.price) {
@@ -129,7 +130,7 @@ export async function settleListingCheckout(checkout: Checkout): Promise<void> {
   // read above and the claim (a resubmit in another tab). The money was taken: flag it.
   const now = await db.listingOrder.findUnique({where: {id: order.id}, select: {status: true}});
   if (now?.status === 'failed' && checkout.amountCents > 0) {
-    await flagForRefund(db, order.id, 'a superseded or failed checkout was paid');
+    await flagLatePayment(db, order.id, {amountCents: checkout.amountCents, currency: checkout.currency, paidAt: dateOf(checkout.paidAt)});
   }
 }
 
