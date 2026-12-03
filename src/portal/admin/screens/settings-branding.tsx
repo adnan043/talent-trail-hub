@@ -199,7 +199,7 @@ function LogoCard({logoUrl}: {logoUrl: string | null}) {
           <p>{`PNG, JPG or WebP, up to ${LIMITS.logoMb} MB. Shown in the header.`}</p>
         </div>
         <span className="toolbar-group">
-          <input ref={input} id="f-logo" type="file" className="visually-hidden" accept={LOGO_TYPES.join(',')} onChange={pick} disabled={upload.isPending} />
+          <input ref={input} id="f-logo" type="file" className="visually-hidden" tabIndex={-1} aria-hidden="true" accept={LOGO_TYPES.join(',')} onChange={pick} disabled={upload.isPending} />
           <Button variant="secondary" pending={upload.isPending} pendingLabel="Uploading…" onClick={() => input.current?.click()}>
             {logoUrl ? 'Replace logo' : 'Upload logo'}
           </Button>
@@ -258,7 +258,7 @@ function FaviconCard({faviconUrl}: {faviconUrl: string | null}) {
           <p>A square PNG, JPG or WebP image. Shown in the browser tab.</p>
         </div>
         <span className="toolbar-group">
-          <input ref={input} id="f-favicon" type="file" className="visually-hidden" accept={LOGO_TYPES.join(',')} onChange={pick} disabled={upload.isPending} />
+          <input ref={input} id="f-favicon" type="file" className="visually-hidden" tabIndex={-1} aria-hidden="true" accept={LOGO_TYPES.join(',')} onChange={pick} disabled={upload.isPending} />
           <Button variant="secondary" pending={upload.isPending} pendingLabel="Uploading…" onClick={() => input.current?.click()}>
             {faviconUrl ? 'Replace favicon' : 'Upload favicon'}
           </Button>

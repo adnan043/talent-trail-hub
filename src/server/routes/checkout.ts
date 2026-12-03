@@ -5,6 +5,7 @@ import {validator} from 'hono/validator';
 
 import type {Viewer} from '../../lib/types';
 import {cookieName, CSRF_COOKIE, readCookie} from '../../platform/auth/cookies';
+import {SiteKeyMissing} from '../../platform/api';
 import {formCsrf, problem, requireAuth, withDb, withViewer} from '../../platform/guards';
 import {
   cancelMembership,
@@ -138,9 +139,24 @@ function askPage(input: CheckoutForm, extra: Record<string, string> = {}): strin
   return `${CHECKOUT_PAGE}?${q.toString()}`;
 }
 
+/**
+ * No Site Key on this site yet (payments not set up): the platform helpers throw `SiteKeyMissing`.
+ * That is 503 `payments_unavailable` (as `startListing` answers), never a 500 (API-15); a plain form
+ * post goes back to the checkout page with the code, like any other refusal.
+ */
+const paymentsNotSetUp = createMiddleware<{Variables: {form?: boolean}}>(async (c, next) => {
+  await next();
+  if (!(c.error instanceof SiteKeyMissing)) return;
+  c.res = undefined;
+  c.res = c.var.form
+    ? new Response(null, {status: 303, headers: {location: `${CHECKOUT_PAGE}?error=payments_unavailable`, 'cache-control': 'no-store'}})
+    : c.json(problem('payments_unavailable', 'Payments are not set up on this site yet.'), 503, {'cache-control': 'no-store'});
+});
+
 export const checkoutRoutes = new Hono()
   .use(bodyLimit({maxSize: 8 * 1024, onError: c => c.json(problem('too_large', 'That request is too large.'), 413)}))
   .use(formCsrf)
+  .use(paymentsNotSetUp)
 
   .post('/', checkoutBody, withViewer, async c => {
     const input = c.var.input;

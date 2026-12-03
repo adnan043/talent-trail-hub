@@ -38,20 +38,29 @@ export const POSTS_PER_HOUR = 20;
 
 /**
  * Counts this attempt of `kind` by this user; false when they already made `limit` in the last
- * hour (`board_attempts`, keyed hash of the user id; swept daily).
+ * hour (`board_attempts`, keyed hash of the user id; swept daily). Call it last, right before the
+ * work it limits: a request refused for another reason must not use up the hour.
  */
-export async function userAttemptAllowed(db: PrismaClient, kind: 'logo' | 'post' | 'profile-file', userId: number, limit: number): Promise<boolean> {
+export async function userAttemptAllowed(
+  db: PrismaClient,
+  kind: 'logo' | 'post' | 'profile-file' | 'apply-user',
+  userId: number,
+  limit: number
+): Promise<boolean> {
   const ipHash = await keyed(`user:${userId}`);
   const since = new Date(Date.now() - 3_600_000);
   // Record FIRST, then look: parallel bursts all see each other. Bounded read on the
   // (kind, ip_hash, created_at) index: at most one row past the limit.
-  await db.boardAttempt.create({data: {kind, ipHash}, select: {id: true}});
+  const {id} = await db.boardAttempt.create({data: {kind, ipHash}, select: {id: true}});
   const recent = await db.boardAttempt.findMany({
     where: {kind, ipHash, createdAt: {gt: since}},
     select: {id: true},
     take: limit + 1,
   });
-  return recent.length <= limit;
+  if (recent.length <= limit) return true;
+  // Refused: taken back out (API-02), so a client that keeps retrying never extends its own wait.
+  await db.boardAttempt.deleteMany({where: {id}});
+  return false;
 }
 
 /** Counts this attempt; false when the user already made `LOGO_UPLOADS_PER_HOUR` in the last hour. */

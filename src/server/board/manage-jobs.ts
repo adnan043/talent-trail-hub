@@ -192,11 +192,12 @@ export const manageJobRoutes = new Hono()
     if (job.needsReview) {
       if (status === 'published') return c.json(NEEDS_REVIEW, 409);
       // Down with changes never reviewed (an employer edit, or closed while in review): listed
-      // again through moderation, never straight onto the board. Approving keeps this end date.
+      // again through moderation, never straight onto the board. The clock waits for the review:
+      // approving gives back the days left from that moment (manage-moderation.ts).
       const reviewUntil = new Date(now.getTime() + days * DAY_MS);
       const {count} = await db.job.updateMany({
         where: {id, status: job.status, expiresAt: job.expiresAt, needsReview: true},
-        data: {status: 'pending_review', expiresAt: reviewUntil, expiryReminderSentAt: null, rejectionReason: null},
+        data: {status: 'pending_review', expiresAt: reviewUntil, expiryReminderSentAt: null, rejectionReason: null, reviewSince: now},
       });
       if (!count) return c.json(problem('changed', 'This job changed in the meantime. Reload and try again.'), 409);
       await audit(db, {...(await actorOf(c)), action: 'job_extended', target: ['job', id], meta: {days, expiresAt: reviewUntil.toISOString(), review: true}});

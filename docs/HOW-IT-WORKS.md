@@ -76,7 +76,7 @@ The admin codenames are declared once, in `src/server/permissions.ts` (`CATALOGU
 | `site:board:reports` | `readBoardReports` | Overview numbers, email log |
 
 **Admins cannot edit an employer's job content** (source `paid`, `credit` or `free`): the API
-answers 403 `employer_job_locked` (`src/server/board/manage-job-edit.ts`). To get it changed, they reject it with a reason.
+answers 403 `employer_job_locked` (`src/server/board/manage-job-edit.ts`). To get it changed, they reject it with a reason; the employer can then edit it and send it back for review (`RESUBMITTABLE` in `src/server/board/employer-jobs.ts`, unless its payment was refunded).
 
 **How it is checked.** On the server, every route runs guards in this order:
 `validator → withViewer → requireAuth → requirePermission('site:…') → withDb`
@@ -168,8 +168,10 @@ The platform gives the site these services. Their code is in `src/platform/` (de
    roles grant `site:job:moderate` gets an `admin-job-review` email (`notifyReviewers`, `src/server/board/review.ts`).
 2. **Approve** publishes it (`publishJob`); an approved edit of a live job keeps its dates.
    The employer gets `job-approved`.
-3. **Reject** needs a reason; status `rejected`, employer gets `job-rejected`. If it was paid,
-   the screen says to refund the order in the platform dashboard.
+3. **Reject** needs a reason; status `rejected`, employer gets `job-rejected`. The employer can fix
+   it and resubmit it (back to review; its paid order still stands). A paid first post that never
+   went live and is rejected or closed is listed under "Refunds to make" on the Overview
+   (`neverDelivered` in `src/server/board/employer-settle.ts`) until it is approved or refunded.
 4. Both are written to the audit log (`src/server/board/manage-moderation.ts`).
 5. **Employer edits are reviewed too** (`jobs.needs_review`). Saving an edit (`PUT /site-api/employer/jobs/:id`,
    `src/server/board/employer-routes.ts`) sets it, unless the board would publish at once and the job
@@ -205,15 +207,21 @@ The platform gives the site these services. Their code is in `src/platform/` (de
    `approved_emailed_at`, `rejected_emailed_at`), at the account's current email.
 
 ### 5.4 Expiry and purge (background jobs)
-`background.json` sets two schedules; both call functions in `src/server/board/tasks.ts`, which
-also back the admin "Run now" buttons. Each change is claimed with a conditional update, so two
+`background.json` sets three schedules (handlers in `src/server/background.ts`); expiry and purge
+call functions in `src/server/board/tasks.ts`, which also back the admin "Run now" buttons. Each change is claimed with a conditional update, so two
 runs at once never send an email twice.
 - **`board-expiry`, every hour** (`runExpiry`): jobs past `expiresAt` become `expired` (email
   `job-expired`), featured flags past `featuredUntil` are removed, and a `job-expiring` reminder
   goes 3 days before (`REMINDER_DAYS`). Public pages also check `expiresAt > now`, so a late run never shows an expired job.
-- **`board-purge`, daily 03:30 UTC** (`runPurge`): application CVs older than `RESUME_RETENTION_DAYS`
+- **`board-purge`, every hour** (`runPurge`): application CVs older than `RESUME_RETENTION_DAYS`
   (180) are deleted (file first, then the fields; a CV the profile still uses is kept until it is
-  replaced or the profile/account is deleted), unattached uploads older than a day are swept, old `board_attempts` rows are removed.
+  replaced or the profile/account is deleted), then applications older than `APPLICATION_RETENTION_DAYS`
+  (730) and email log rows older than `EMAIL_LOG_RETENTION_DAYS` (90); unattached uploads older than
+  a day are swept, old `board_attempts` rows are removed. Each run has a time budget; a backlog is
+  caught up over the next hours.
+- **`board-email-retry`, every 10 minutes** (`retryBoardEmails`, `src/server/board/email.ts`): board
+  emails that failed for a reason that may pass (mail service busy, no `RESEND_API_KEY` yet) are
+  sent again, within a retry window.
 Runs that changed something are written to the audit log.
 
 ### 5.5 Single-company mode (F39)

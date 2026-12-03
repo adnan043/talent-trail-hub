@@ -75,12 +75,23 @@ class TierRule extends Error {
   }
 }
 
-/** Checked on the stored rows inside the write's transaction: 1 to 3 active tiers. */
-async function checkActive(tx: Pick<PrismaClient, 'listingTier'>) {
+class TooManyTiers extends Error {}
+
+/**
+ * Checked on the stored rows inside the write's transaction, after the write: 1 to 3 active tiers.
+ * Only a save that moves the count the WRONG way is refused, so a board already outside the range
+ * (older data) can always be brought back into it.
+ */
+async function checkActive(tx: Pick<PrismaClient, 'listingTier'>, before: number) {
   const active = await tx.listingTier.count({where: {isActive: true}});
-  if (active < 1) throw new TierRule('isActive', 'Keep at least one active listing tier.');
-  if (active > LIMITS.tiersActiveMax) throw new TierRule('isActive', `Up to ${LIMITS.tiersActiveMax} tiers can be active at once. Deactivate one first.`);
+  if (active < 1 && active < before) throw new TierRule('isActive', 'Keep at least one active listing tier.');
+  if (active > LIMITS.tiersActiveMax && active > before) {
+    throw new TierRule('isActive', `Up to ${LIMITS.tiersActiveMax} tiers can be active at once. Deactivate one first.`);
+  }
 }
+
+/** Tier writes one at a time (DATA-01): two saves at once could each count before the other wrote. */
+const lockTiers = (tx: Pick<PrismaClient, '$executeRaw'>) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('listing_tiers'))`;
 
 const guard = [withViewer, requireAuth, requirePermission(PERMISSIONS.BOARD_SETTINGS), withDb] as const;
 
@@ -137,10 +148,10 @@ async function save(c: TierContext, id: number | null, input: TierInput) {
   const db = c.var.db;
   const existing = id ? await db.listingTier.findUnique({where: {id}, select: tierSelect}) : null;
   if (id && !existing) return c.json(problem('not_found', 'No such tier.'), 404);
-  // The list shows MAX_TIERS: a tier past it could never be seen or edited.
-  if (!existing && (await db.listingTier.count()) >= MAX_TIERS) {
-    return c.json(problem('too_many_tiers', `A board keeps at most ${MAX_TIERS} tiers. Edit an inactive one instead.`), 409);
-  }
+  // The list shows MAX_TIERS: a tier past it could never be seen or edited. A quick answer here;
+  // checked again under the lock below.
+  const tooMany = () => c.json(problem('too_many_tiers', `A board keeps at most ${MAX_TIERS} tiers. Edit an inactive one instead.`), 409);
+  if (!existing && (await db.listingTier.count()) >= MAX_TIERS) return tooMany();
 
   const copy: {priceCents: number; currency: string} = {
     priceCents: existing?.priceCents ?? 0,
@@ -166,14 +177,15 @@ async function save(c: TierContext, id: number | null, input: TierInput) {
 
   try {
     const tier = await db.$transaction(async tx => {
+      await lockTiers(tx);
       const data = {...input, ...copy};
+      // One after the other: a transaction's queries share one connection.
+      const before = await tx.listingTier.count({where: {isActive: true}});
+      if (!existing && (await tx.listingTier.count()) >= MAX_TIERS) throw new TooManyTiers();
       const row = existing
         ? await tx.listingTier.update({where: {id: existing.id}, data, select: tierSelect})
-        : await tx.listingTier.create({
-            data: {...data, sortOrder: (await tx.listingTier.count({where: {isActive: true}})) + 1},
-            select: tierSelect,
-          });
-      await checkActive(tx);
+        : await tx.listingTier.create({data: {...data, sortOrder: before + 1}, select: tierSelect});
+      await checkActive(tx, before);
       return row;
     });
     await audit(db, {
@@ -185,6 +197,7 @@ async function save(c: TierContext, id: number | null, input: TierInput) {
     return c.json({tier}, existing ? 200 : 201);
   } catch (err) {
     if (err instanceof TierRule) return invalid(c, {[err.field]: err.message}, err.message);
+    if (err instanceof TooManyTiers) return tooMany();
     throw err;
   }
 }

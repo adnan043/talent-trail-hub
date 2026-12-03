@@ -8,21 +8,21 @@ import {SiteKeyMissing} from '../../platform/api';
 import {config} from '../../platform/config';
 import {problem, requireAuth, requirePermission, withDb, withViewer} from '../../platform/guards';
 import {PERMISSIONS} from '../permissions';
-import {actorOf, asObject, deleteStoredFiles, handFilesToPurge, idParam, invalid, queueFilesForPurge} from './manage-shared';
+import {actorOf, asObject, idParam, invalid, queueFilesForPurge} from './manage-shared';
+import {addressesOf, deleteApplications, deleteFiles, eraseApplications} from './privacy-erase';
 import {runPurge} from './tasks';
 
 /**
  * F36 privacy tool: look up an email (POSTed, never in a URL), see what the board keeps for it,
  * delete all of it or one application. Applications with their resume files and resume upload
- * rows, the email log's rows to that address, and the job seeker profile of the account with that
+ * rows, the email log's rows to that address (and, for an account, to every address it used here:
+ * an older one it changed from, the ones it applied with; PRIV-02), and the job seeker profile of the account with that
  * address (its details, photo and CV; the account itself stays, as a plain account that can set up
  * a profile again). Jobs, companies, users and orders stay.
  * The audit log never holds the address: a salted hash (HMAC with the site's secret) lets a later
  * request be matched to this one.
  */
 const ITEMS = 100;
-const MAX_DELETE_ROUNDS = 50;
-const DELETE_BATCH = 500;
 const encoder = new TextEncoder();
 
 export async function emailAuditHash(email: string): Promise<string> {
@@ -41,36 +41,6 @@ const emailBody = validator('json', (value, c) => {
   return {email, applicationId};
 });
 
-/** Deletes these applications (and their upload rows), keeps the jobs' counters; returns their resume files. */
-async function deleteApplications(db: PrismaClient, ids: number[]): Promise<{files: string[]; count: number}> {
-  if (!ids.length) return {files: [], count: 0};
-  return db.$transaction(async tx => {
-    const apps = await tx.application.findMany({where: {id: {in: ids}}, select: {id: true, jobId: true, resumeFileId: true}});
-    // Only the files nothing else uses (a profile CV stays while the profile has it).
-    const files = await handFilesToPurge(tx as unknown as PrismaClient, apps.map(a => a.id), apps.flatMap(a => (a.resumeFileId ? [a.resumeFileId] : [])));
-    const {count} = await tx.application.deleteMany({where: {id: {in: apps.map(a => a.id)}}});
-    const perJob = new Map<number, number>();
-    for (const a of apps) perJob.set(a.jobId, (perJob.get(a.jobId) ?? 0) + 1);
-    if (perJob.size) {
-      // Every job's counter in ONE statement (never a query per job), never below zero.
-      const jobIds = [...perJob.keys()];
-      const counts = jobIds.map(id => perJob.get(id)!);
-      await tx.$executeRaw`
-        UPDATE "jobs" j SET "application_count" = GREATEST(j."application_count" - d.n, 0)
-        FROM unnest(${jobIds}::int[], ${counts}::int[]) AS d(id, n)
-        WHERE j."id" = d.id`;
-    }
-    return {files, count};
-  });
-}
-
-/** Files go once the rows are gone (no application points at a missing file); any left, the nightly purge deletes. */
-async function deleteFiles(db: PrismaClient, requestUrl: string, fileIds: string[]): Promise<number> {
-  const left = await deleteStoredFiles(db, requestUrl, fileIds, Date.now() + 20_000);
-  if (left) console.warn(`privacy: ${left} resume files left for the nightly purge`);
-  return left;
-}
-
 /** The job seeker profile of the account with this (normalized) address, if any. */
 async function profileOf(db: PrismaClient, email: string) {
   const user = await db.user.findUnique({where: {email}, select: {id: true}});
@@ -78,13 +48,17 @@ async function profileOf(db: PrismaClient, email: string) {
 }
 
 /**
- * The applications of this address: those sent with it, and those sent from the account that now
- * has it (under an older address it has since changed).
+ * What belongs to this address: the applications sent with it, and those sent from the account that
+ * now has it (under an older address it has since changed); the email log's rows to it, and to every
+ * other address that account used here.
  */
-async function applicationsWhere(db: PrismaClient, email: string) {
+async function scopeOf(db: PrismaClient, email: string) {
   const user = await db.user.findUnique({where: {email}, select: {id: true}});
-  return user ? {OR: [{email}, {applicantUserId: user.id}]} : {email};
+  if (!user) return {applications: {email}, addresses: [email]};
+  return {applications: {OR: [{email}, {applicantUserId: user.id}]}, addresses: await addressesOf(db, user.id, email)};
 }
+
+const applicationsWhere = async (db: PrismaClient, email: string) => (await scopeOf(db, email)).applications;
 
 const guard = [withViewer, requireAuth, requirePermission(PERMISSIONS.PRIVACY_MANAGE), withDb] as const;
 
@@ -92,15 +66,15 @@ export const managePrivacyRoutes = new Hono()
   .post('/lookup', emailBody, ...guard, async c => {
     const {email} = c.req.valid('json');
     const db = c.var.db;
-    const mine = await applicationsWhere(db, email);
+    const scope = await scopeOf(db, email);
     const [rows, logs, profile] = await Promise.all([
       db.application.findMany({
-        where: mine,
+        where: scope.applications,
         select: {id: true, createdAt: true, resumeFileId: true, job: {select: {title: true, company: {select: {name: true}}}}},
         orderBy: {id: 'desc'},
         take: ITEMS + 1,
       }),
-      db.emailLog.findMany({where: {to: email}, select: {id: true}, orderBy: {id: 'desc'}, take: ITEMS + 1}),
+      db.emailLog.findMany({where: {to: {in: scope.addresses}}, select: {id: true}, orderBy: {id: 'desc'}, take: ITEMS + 1}),
       profileOf(db, email),
     ]);
     const items = rows.slice(0, ITEMS).map(a => ({
@@ -132,19 +106,13 @@ export const managePrivacyRoutes = new Hono()
     const {email} = c.req.valid('json');
     const db = c.var.db;
     const result: PrivacyDeleted = {applications: 0, resumeFiles: 0, emailLogs: 0, profiles: 0};
-    const files: string[] = [];
-    // In batches, so a long history never builds one huge statement; bounded in time (a person
-    // with even more rows is finished by running it again: the lookup shows what is left).
-    const deadline = Date.now() + 20_000;
-    const mine = await applicationsWhere(db, email);
-    for (let round = 0; round < MAX_DELETE_ROUNDS && Date.now() < deadline; round++) {
-      const batch = await db.application.findMany({where: mine, select: {id: true}, take: DELETE_BATCH});
-      const done = await deleteApplications(db, batch.map(a => a.id));
-      result.applications += done.count;
-      files.push(...done.files);
-      if (batch.length < DELETE_BATCH) break;
-    }
-    result.emailLogs = (await db.emailLog.deleteMany({where: {to: email}})).count;
+    // The addresses BEFORE the applications go (their addresses are among them). In batches, bounded
+    // in time: a person with even more rows is finished by running it again (the lookup shows what is left).
+    const scope = await scopeOf(db, email);
+    const erased = await eraseApplications(db, scope.applications, Date.now() + 20_000);
+    result.applications = erased.count;
+    const files = [...erased.files];
+    result.emailLogs = (await db.emailLog.deleteMany({where: {to: {in: scope.addresses}}})).count;
     // The job seeker profile, after the applications (so its CV is no longer shared by them).
     const profile = await profileOf(db, email);
     if (profile) {
@@ -209,10 +177,16 @@ function purgeMessage(s: Record<string, number>): string {
   const done: string[] = [];
   if (s.resumesPurged) done.push(n(s.resumesPurged, 'old resume deleted', 'old resumes deleted'));
   if (s.uploadsSwept) done.push(n(s.uploadsSwept, 'unused upload removed', 'unused uploads removed'));
+  if (s.applicationsDeleted) done.push(n(s.applicationsDeleted, 'application past its retention deleted', 'applications past their retention deleted'));
+  if (s.emailLogsDeleted) done.push(n(s.emailLogsDeleted, 'old email log row deleted', 'old email log rows deleted'));
+  if (s.orphanApplicationsDeleted) done.push(n(s.orphanApplicationsDeleted, 'application of a deleted account removed', 'applications of deleted accounts removed'));
   if (s.profilesSwept) done.push(n(s.profilesSwept, 'profile of a deleted account removed', 'profiles of deleted accounts removed'));
+  if (s.checkoutsAbandoned) done.push(n(s.checkoutsAbandoned, 'abandoned checkout closed', 'abandoned checkouts closed'));
+  if (s.abandonedJobsClosed) done.push(n(s.abandonedJobsClosed, 'unpaid job closed', 'unpaid jobs closed'));
   if (s.attemptsSwept) done.push(n(s.attemptsSwept, 'old rate-limit record cleared', 'old rate-limit records cleared'));
   const failed = (s.resumesFailed ?? 0) + (s.uploadsFailed ?? 0);
   let msg = done.length ? `Clean-up done: ${done.join(', ')}.` : 'Clean-up done: nothing was due.';
   if (failed) msg += ` ${n(failed, 'file', 'files')} could not be deleted; the next run will try again.`;
+  if (s.resumesBacklog) msg += ' More old resumes are waiting: the hourly run goes on with them.';
   return msg;
 }

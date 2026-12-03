@@ -12,8 +12,10 @@ import {notifyNewApplication, ownerInactive} from '../board/applicants';
 import {accountKind} from '../board/applicant-profile';
 import {ipHashOf} from '../board/ip';
 import {publicJobWhere} from '../board/public';
+import {APPLICATION_KEY} from '../board/email';
 import {after} from '../board/after';
 import {cachedBoardSettings} from '../board/brand';
+import {userAttemptAllowed} from '../board/employer-logo';
 import {isSingleCompany} from '../board/settings';
 import {applicantRoutes} from './applications-manage';
 
@@ -38,17 +40,23 @@ type Env = {Variables: {viewer: Viewer; db: PrismaClient}};
 
 /**
  * Records this attempt FIRST, then counts the hour's attempts (itself included): true over `limit`.
- * Insert-then-count, so a parallel burst cannot all read "under the limit" before any writes.
+ * Insert-then-count, so a parallel burst cannot all read "under the limit" before any writes. A
+ * refused attempt is taken back out (API-02): only what was let through uses up the hour, so a
+ * client that keeps retrying is let in again as soon as the hour allows.
  */
 export async function overLimit(db: Db, kind: Kind, ipHash: string, limit: number): Promise<boolean> {
-  await db.boardAttempt.create({data: {kind, ipHash}, select: {id: true}});
+  const {id} = await db.boardAttempt.create({data: {kind, ipHash}, select: {id: true}});
   const recent = await db.boardAttempt.findMany({
     where: {kind, ipHash, createdAt: {gt: new Date(Date.now() - HOUR_MS)}},
     select: {id: true},
     take: limit + 1,
   });
-  return recent.length > limit;
+  if (recent.length <= limit) return false;
+  await db.boardAttempt.deleteMany({where: {id}});
+  return true;
 }
+
+const ALREADY_APPLIED = problem('already_applied', 'You have already applied for this job.');
 
 const noIp = (c: Context) => c.json(problem('auth_not_configured', 'Applying is not set up on this site yet.'), 503);
 
@@ -70,6 +78,33 @@ const slugOf = (c: Context) => {
   return SLUG_RE.test(slug) ? slug : null;
 };
 
+/**
+ * DATA-10: the apply emails, only while the application and its account still exist; and when the
+ * account was deleted (or the application erased) WHILE they were being sent, what they logged is
+ * erased again: the erase that ran meanwhile could not see rows written after it.
+ */
+async function notifyIfStillThere(db: Db, applicationId: number, candidate: {email: string; userId: number}, send: () => Promise<unknown>) {
+  const stillThere = async () => {
+    const [app, account] = await Promise.all([
+      db.application.findUnique({where: {id: applicationId}, select: {id: true}}),
+      db.user.findUnique({where: {id: candidate.userId}, select: {id: true}}),
+    ]);
+    return {app: app !== null, account: account !== null};
+  };
+  const before = await stillThere();
+  if (!before.app || !before.account) return;
+  await send();
+  const now = await stillThere();
+  if (now.app && now.account) return;
+  await Promise.all([
+    // The candidate's own address, only when the account is gone (as the account-delete hook does).
+    now.account ? null : db.emailLog.deleteMany({where: {to: candidate.email}}),
+    db.$executeRaw`
+      UPDATE "email_logs" SET "vars" = NULL, "retry_at" = NULL, "error" = 'Not sent: the application was erased.', "updated_at" = now()
+      WHERE "retry_at" IS NOT NULL AND "vars" ->> ${APPLICATION_KEY}::text = ${String(applicationId)}::text`,
+  ]);
+}
+
 const applyProfileSelect = {phone: true, profileUrl: true, headline: true, photoFileId: true, resumeFileId: true, resumeFileName: true} as const;
 
 export const applicationRoutes = new Hono<Env>()
@@ -84,8 +119,9 @@ export const applicationRoutes = new Hono<Env>()
     if (!ipHash) return noIp(c);
 
     const slug = slugOf(c);
-    // One parallel trip: the profile, and the job (by its unique slug, once the cached settings are in).
-    const [{settings, job}, profile] = await Promise.all([
+    // One parallel trip: the profile, the job (by its unique slug, once the cached settings are in),
+    // and whether this account already applied to it (answered before any limit is used up).
+    const [{settings, job}, profile, applied] = await Promise.all([
       cachedBoardSettings(db).then(async settings => ({
         settings,
         job: slug
@@ -96,6 +132,7 @@ export const applicationRoutes = new Hono<Env>()
           : null,
       })),
       db.applicantProfile.findUnique({where: {userId: viewer.id!}, select: applyProfileSelect}),
+      slug ? db.application.findFirst({where: {applicantUserId: viewer.id!, job: {slug}}, select: {id: true}}) : null,
     ]);
     if (!profile) return c.json(problem('not_applicant', 'Set up your job seeker profile to apply.'), 409);
     const missing = missingToApply({hasPhoto: profile.photoFileId !== null, resumeFileName: profile.resumeFileId});
@@ -108,8 +145,14 @@ export const applicationRoutes = new Hono<Env>()
     if (await ownerInactive(db, job.company.ownerUserId, isSingleCompany(settings))) {
       return c.json(problem('not_found', 'This job is no longer taking applications.'), 404);
     }
-    // Counted only now: a refusal above (profile not finished, job closed, own job) sends nothing,
-    // so it never uses up the hour's applications of a job seeker who then fixes it and applies.
+    // The address is the session's own, so saying so tells nobody anything new.
+    if (applied) return c.json(ALREADY_APPLIED, 409);
+    // Counted only now: a refusal above (profile not finished, job closed, own job, already applied)
+    // sends nothing, so it never uses up the hour's applications. The account first, then a loose
+    // ceiling per address (API-01).
+    if (!(await userAttemptAllowed(db, 'apply-user', viewer.id!, LIMITS.appliesPerUserHour))) {
+      return c.json(problem('rate_limited', 'You have sent a lot of applications in the last hour. Try again later.'), 429);
+    }
     if (await overLimit(db, 'apply', ipHash, LIMITS.appliesPerIpHour)) {
       return c.json(problem('rate_limited', 'Too many applications from here in the last hour. Try again later.'), 429);
     }
@@ -118,14 +161,21 @@ export const applicationRoutes = new Hono<Env>()
     // ONE statement, so one implicit transaction and one round trip (an interactive transaction
     // opens its own connection and takes five). It locks the profile row and reads the CV as it is
     // NOW: a CV replaced meanwhile (`/resume/complete` waits on this lock) never deletes the file this
-    // application points at. A second application from this account inserts nothing
-    // (ON CONFLICT on the per-job unique key) and leaves the counter alone. The counter is raw so
-    // it leaves `updated_at` (the sitemap's lastmod) alone, like the view and click counters.
-    const [result] = await db.$queryRaw<{has_cv: boolean; inserted: boolean}[]>`
-      WITH cv AS (
-        SELECT "resume_file_id", "resume_file_name" FROM "applicant_profiles"
-        WHERE "user_id" = ${viewer.id!}::int AND "resume_file_id" IS NOT NULL
-        FOR UPDATE
+    // application points at. DATA-10: it also needs the ACCOUNT row, still active, and holds it
+    // (`FOR KEY SHARE`) until the application is stored: a delete-account sent at the same moment
+    // either waits for this insert (and then its erase removes it) or has already deleted the account
+    // (and nothing is inserted). The session's token alone is not proof the account still exists.
+    // A second application from this account inserts nothing (ON CONFLICT on the per-job unique key)
+    // and leaves the counter alone. The counter is raw so it leaves `updated_at` (the sitemap's
+    // lastmod) alone, like the view and click counters.
+    const [result] = await db.$queryRaw<{has_account: boolean; has_cv: boolean; id: number | null}[]>`
+      WITH acct AS (
+        SELECT "id" FROM "users" WHERE "id" = ${viewer.id!}::int AND "status" = 'active'
+        FOR KEY SHARE
+      ), cv AS (
+        SELECT p."resume_file_id", p."resume_file_name" FROM "applicant_profiles" p
+        WHERE p."user_id" = ${viewer.id!}::int AND p."resume_file_id" IS NOT NULL AND EXISTS (SELECT 1 FROM acct)
+        FOR UPDATE OF p
       ), ins AS (
         INSERT INTO "applications" ("job_id", "applicant_user_id", "name", "email", "phone", "profile_url", "cover_note",
           "resume_file_id", "resume_file_name", "consent_at", "consent_text", "ip_hash", "updated_at")
@@ -138,14 +188,19 @@ export const applicationRoutes = new Hono<Env>()
         UPDATE "jobs" SET "application_count" = "application_count" + 1
         WHERE "id" = ${job.id}::int AND EXISTS (SELECT 1 FROM ins)
       )
-      SELECT EXISTS (SELECT 1 FROM cv) AS "has_cv", EXISTS (SELECT 1 FROM ins) AS "inserted"`;
-    if (!result?.has_cv) return c.json(problem('profile_incomplete', 'Add your CV to your profile first.'), 422);
-    // The address is the session's own, so saying so tells nobody anything new.
-    if (!result.inserted) return c.json(problem('already_applied', 'You have already applied for this job.'), 409);
+      SELECT EXISTS (SELECT 1 FROM acct) AS "has_account", EXISTS (SELECT 1 FROM cv) AS "has_cv", (SELECT "id" FROM ins) AS "id"`;
+    if (!result?.has_account) return c.json(problem('account_inactive', 'This account is no longer active.'), 403);
+    if (!result.has_cv) return c.json(problem('profile_incomplete', 'Add your CV to your profile first.'), 422);
+    if (result.id === null) return c.json(ALREADY_APPLIED, 409);
+    const applicationId = result.id;
 
     // The confirmation and the employer's alert go AFTER the answer (a failed send is logged, never fails this).
-    const candidate = {name, email};
-    after(c, `apply emails for job ${job.id}`, () => notifyNewApplication(c, db, {job, candidate, boardName: settings.name, singleCompany: isSingleCompany(settings), settings}));
+    const candidate = {name, email, userId: viewer.id!};
+    after(c, `apply emails for job ${job.id}`, () =>
+      notifyIfStillThere(db, applicationId, candidate, () =>
+        notifyNewApplication(c, db, {job, candidate, boardName: settings.name, singleCompany: isSingleCompany(settings), settings, applicationId})
+      )
+    );
     return c.json({ok: true, message: 'Application sent. Follow it under My applications in your dashboard.'}, 201);
   })
 
@@ -159,7 +214,9 @@ export const applicationRoutes = new Hono<Env>()
     const no = (reason: CanApplyAnswer['reason'], more: Partial<CanApplyAnswer> = {}) => c.json<CanApplyAnswer>({canApply: false, reason, ...more});
     if (viewer.state !== 'user' || !viewer.id) return no('sign_in');
     if (!slug) return no(null);
-    const email = viewer.email ? normalizeEmail(viewer.email) : null;
+    // Only a CONFIRMED address matches old guest applications (as My applications requires): the
+    // answer carries that application's status, which is the address owner's to see (SEC-06).
+    const email = viewer.email && viewer.emailVerified ? normalizeEmail(viewer.email) : null;
     // Applied from this account (even under an older email), or an old GUEST application with this
     // address. Another account's application never counts: an address can pass to a new account.
     const mine = {OR: [{applicantUserId: viewer.id}, ...(email ? [{applicantUserId: null, email}] : [])]};

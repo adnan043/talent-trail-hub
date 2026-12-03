@@ -309,6 +309,11 @@ function Shell() {
   const groups = visibleGroups(me.data, kind);
   const crumbs = crumbsFor(groups, pathname, title);
   const isStaff = Boolean(abilities?.readBoardReports || abilities?.manageJobs || abilities?.moderateJobs || abilities?.manageUsers);
+  // The account menus' names start with what the trigger shows (audit UI-14, voice control).
+  const menuName = (shown: (string | null | undefined)[]) => {
+    const text = shown.filter(Boolean).join(' ');
+    return signingOut ? 'Signing out…' : text ? `${text}, account menu` : 'Account menu';
+  };
   const accountItems = [
     {label: 'Your account', icon: 'user' as const, onSelect: () => void navigate({to: '/account'})},
     {label: 'Back to the website', icon: 'globe' as const, onSelect: () => window.location.assign('/')},
@@ -364,7 +369,7 @@ function Shell() {
             </a>
             <div className="app-me">
               <Menu
-                label={`Account menu for ${viewer.name ?? 'you'}`}
+                label={menuName([viewer.name, viewer.email])}
                 align="start"
                 disabled={signingOut}
                 trigger={
@@ -423,7 +428,7 @@ function Shell() {
             ) : (
               viewer && (
                 <Menu
-                  label={`Account menu for ${viewer.name ?? 'you'}`}
+                  label={menuName([viewer.name])}
                   trigger={
                     <>
                       {signingOut ? <span className="spinner" aria-hidden="true" /> : <Avatar name={viewer.name ?? ''} size="sm" />}

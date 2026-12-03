@@ -5,6 +5,7 @@ import {useState} from 'react';
 import {matchCheck, passwordChecks} from '../../lib/password-checks';
 import {AUTH_RULES, rules} from '../../lib/rules';
 import type {Viewer} from '../../lib/types';
+import type {AccountKind} from '../../lib/types-profile';
 import {api, ApiError, read} from '../api';
 import {type DeviceSession, sessionsQuery, twoFactorQuery} from '../queries';
 import {ago, useMe} from '../shared';
@@ -244,7 +245,7 @@ function PasswordSection({viewer}: {viewer: Viewer}) {
             <Field id="f-newPassword" label="New password" error={password.error('newPassword')}>
               <PasswordInput
                 {...password.field('newPassword')}
-                aria-describedby={`${password.field('newPassword')['aria-describedby']} f-newPassword-checks`}
+                aria-describedby="f-newPassword-checks"
                 autoComplete="new-password"
                 placeholder="At least 10 characters"
               />
@@ -259,7 +260,7 @@ function PasswordSection({viewer}: {viewer: Viewer}) {
             <Field id="f-confirm" label="Type it again" error={password.error('confirm')}>
               <PasswordInput
                 {...password.field('confirm')}
-                aria-describedby={`${password.field('confirm')['aria-describedby']} f-confirm-checks`}
+                aria-describedby={password.values.confirm || passwordTried ? 'f-confirm-checks' : undefined}
                 autoComplete="new-password"
                 placeholder="Repeat the new password"
               />
@@ -560,8 +561,15 @@ function DevicesSection() {
   );
 }
 
+const DELETE_WORDS: Record<AccountKind, string> = {
+  applicant: 'This removes your account, your job seeker profile and the applications you sent (employers can no longer see them), and signs you out everywhere. It can’t be undone.',
+  employer: 'This removes your account and signs you out everywhere. Your live jobs are taken off the board. It can’t be undone.',
+  none: "This removes your account and signs you out everywhere. It can't be undone.",
+};
+
 function DeleteSection() {
   const needsPassword = usePasswordNeeded();
+  const kind = useMe().data?.account.kind ?? 'none';
   const form = useForm(
     {password: '', confirm: ''},
     {
@@ -575,7 +583,7 @@ function DeleteSection() {
     onError: err => err instanceof ApiError && form.setServerErrors(err.fields),
   });
   return (
-    <Card tone="danger" title="Delete your account" description="This removes your account and signs you out everywhere. It can't be undone.">
+    <Card tone="danger" title="Delete your account" description={DELETE_WORDS[kind]}>
       <form
         className="form-stack"
         noValidate

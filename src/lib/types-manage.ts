@@ -25,6 +25,16 @@ export interface ManageOverview {
   topJobs: {id: number; title: string; slug: string; company: string; views: number; applicants: number}[];
 }
 
+/**
+ * `GET /manage/overview/refunds?after=`: paid orders the board owes back, the longest-waiting first,
+ * 10 a page. `nextAfter` (only when `more`) asks for the next page.
+ */
+export interface ManageRefunds {
+  items: {orderId: number; number: string; kind: 'new' | 'renew'; company: string; jobTitle: string | null; amountCents: number; currency: string; flaggedAt: string}[];
+  more: boolean;
+  nextAfter?: string;
+}
+
 export type ActivityRange = '7d' | '30d' | '90d' | '12m';
 
 /** The dashboard's activity table: one row per day (or month for `12m`), newest first. */
@@ -227,12 +237,16 @@ export interface EmailLogRow {
   to: string;
   status: EmailLogStatus;
   error: string | null;
+  /** Another try is planned (OPS-02). */
+  retrying: boolean;
   createdAt: string;
 }
 
 export interface EmailLogPage {
   emails: EmailLogRow[];
   nextBefore: string | null;
+  /** Whether the mail service key and a sender address (`EMAIL_FROM`) are set (BIZ-04). */
+  setup: {mailService: boolean; sender: boolean};
 }
 
 export interface FooterLink {

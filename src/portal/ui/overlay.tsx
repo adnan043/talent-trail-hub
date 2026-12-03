@@ -30,12 +30,36 @@ import {Icon, type IconName} from './icon';
 
 function useDialog(open: boolean, onClose: () => void, dismissible: boolean) {
   const ref = useRef<HTMLDialogElement>(null);
+  // What had focus when it opened (the Edit button, a row menu's trigger): focus goes back there when
+  // it closes, also when the screen unmounts it (`{x && <Drawer open />}`), which never calls
+  // `close()`, so the browser can't (audit UI-03).
+  const opener = useRef<HTMLElement | null>(null);
+  const giveBack = () => {
+    const target = opener.current;
+    opener.current = null;
+    if (!target?.isConnected) return;
+    // Only when focus is lost (on <body>) or still in this dialog: never take it from where a save
+    // or a navigation put it.
+    const active = document.activeElement;
+    if (active && active !== document.body && !ref.current?.contains(active)) return;
+    target.focus({preventScroll: true});
+  };
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
+    if (open && !dialog.open) {
+      const active = document.activeElement;
+      opener.current = active instanceof HTMLElement && active !== document.body ? active : null;
+      dialog.showModal();
+    }
+    if (!open && dialog.open) {
+      dialog.close();
+      giveBack();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => () => giveBack(), []);
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;

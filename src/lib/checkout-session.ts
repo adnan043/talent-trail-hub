@@ -184,6 +184,11 @@ export interface OpenCheckoutOptions {
   onPaid?: () => void;
   /** The window kind: called with the open window, so a page can focus or close it. */
   onWindow?: (win: Window, stop: () => void) => void;
+  /**
+   * The window kind: this page can no longer see the payment window (closed, or gone to the
+   * provider's site, which looks the same). Still waiting on its status: offer a way out.
+   */
+  onLost?: () => void;
 }
 
 /** What `openCheckout()` did. `element`: nothing; mount the provider's form from the result. */
@@ -224,6 +229,7 @@ export async function openCheckout(result: CheckoutResult, options: OpenCheckout
       status: options.getStatus ?? (async () => null),
       onPaid: options.onPaid ?? (() => window.location.assign(step.returnUrl)),
       onClosed: reason => options.onDismiss?.(reason),
+      onLost: options.onLost,
     });
     options.onWindow?.(win, stop);
     return 'window';
@@ -233,20 +239,34 @@ export async function openCheckout(result: CheckoutResult, options: OpenCheckout
 
 /**
  * Wait for the payment window: its status every 2.5 s (at most 30 minutes) and right away when
- * the return page inside it reports back. Paid → closes it, `onPaid`. Failed / expired, or closed
- * without paying (one last look first) → `onClosed`. Returns a stop function.
+ * the return page inside it reports back. Paid → closes it, `onPaid`. Failed / expired, or 30
+ * minutes without an answer → `onClosed`. Returns a stop function.
+ *
+ * `win.closed` is NOT taken as "the buyer closed it": the site sends
+ * `Cross-Origin-Opener-Policy: same-origin`, so the moment the window goes to the provider's own
+ * site this page loses its handle and `closed` reads true while the buyer is still paying. So a
+ * closed-looking window only makes us look at the status at once (paid → done) and tells the
+ * page once (`onLost`), which offers a way out; the status keeps deciding. The return page
+ * reports back through a `BroadcastChannel` (same origin), which that cut does not stop.
  */
 export function watchPaymentWindow(
   win: Window,
-  {status, onPaid, onClosed}: {status: () => Promise<string | null>; onPaid: () => void; onClosed: (reason: 'closed' | 'failed') => void}
+  {
+    status,
+    onPaid,
+    onClosed,
+    onLost,
+  }: {status: () => Promise<string | null>; onPaid: () => void; onClosed: (reason: 'closed' | 'failed') => void; onLost?: () => void}
 ): () => void {
   let done = false;
   const started = Date.now();
   const timers: ReturnType<typeof setInterval>[] = [];
+  const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(MESSAGE) : null;
   const finish = () => {
     done = true;
     timers.forEach(t => clearInterval(t));
     window.removeEventListener('message', onMessage);
+    channel?.close();
   };
   const check = async (final: boolean) => {
     if (done) return;
@@ -268,10 +288,8 @@ export function watchPaymentWindow(
       onClosed('closed');
     }
   };
-  const onMessage = (event: MessageEvent) => {
-    if (event.origin !== window.location.origin) return;
-    const data = event.data as {type?: string} | null;
-    if (!data || data.type !== MESSAGE) return;
+  const returned = () => {
+    if (done) return;
     // Back from the provider: check now, then a few more times (it may need a moment).
     void check(false);
     let tries = 0;
@@ -282,7 +300,22 @@ export function watchPaymentWindow(
     }, 2000);
     timers.push(again);
   };
+  const onMessage = (event: MessageEvent) => {
+    if (event.origin !== window.location.origin) return;
+    const data = event.data as {type?: string} | null;
+    if (!data || data.type !== MESSAGE) return;
+    returned();
+  };
   window.addEventListener('message', onMessage);
+  if (channel) {
+    channel.onmessage = (event: MessageEvent) => {
+      const data = event.data as {type?: string} | null;
+      if (!data || data.type !== MESSAGE || done) return;
+      // Heard: the return page may close itself now (this page goes on from here).
+      channel.postMessage({type: MESSAGE, result: 'heard'});
+      returned();
+    };
+  }
   timers.push(
     setInterval(() => {
       if (Date.now() - started > 30 * 60_000) {
@@ -302,7 +335,11 @@ export function watchPaymentWindow(
     }
     if (closed) {
       clearInterval(closedCheck);
-      setTimeout(() => void check(true), 600);
+      // Closed, or only out of reach (see above): look now, keep waiting on the status.
+      setTimeout(() => {
+        void check(false);
+        if (!done) onLost?.();
+      }, 600);
     }
   }, 1000);
   timers.push(closedCheck);
@@ -315,9 +352,24 @@ export function watchPaymentWindow(
  * page checks the checkout's status and goes on.
  */
 export function notifyPaymentOpener(): void {
-  if (new URLSearchParams(window.location.search).has('checkout')) forgetAttempts();
-  if (window.name !== PAYMENT_WINDOW || !window.opener) return;
   if (!new URLSearchParams(window.location.search).has('checkout')) return;
+  forgetAttempts();
+  // The page that opened the payment window usually lost its handle to it (COOP, see
+  // `watchPaymentWindow`; the window's name and opener are gone too), so tell every page of this
+  // site that is waiting for a payment. One that hears answers "heard": only then does this window
+  // close, so a return in the buyer's own tab (no window) stays on its page.
+  if (typeof BroadcastChannel === 'function') {
+    const channel = new BroadcastChannel(MESSAGE);
+    channel.onmessage = (event: MessageEvent) => {
+      const data = event.data as {type?: string; result?: string} | null;
+      if (data?.type !== MESSAGE || data.result !== 'heard') return;
+      channel.close();
+      window.close();
+    };
+    channel.postMessage({type: MESSAGE, result: 'returned'});
+    setTimeout(() => channel.close(), 10_000);
+  }
+  if (window.name !== PAYMENT_WINDOW || !window.opener) return;
   try {
     if ((window.opener as Window).location.origin !== window.location.origin) return;
   } catch {

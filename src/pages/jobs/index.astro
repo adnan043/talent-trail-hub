@@ -468,7 +468,9 @@ const showing = total != null && jobs.length <= total ? `Showing 1–${jobs.leng
       trigger.setAttribute('aria-expanded', 'false');
       const labelId = `${select.id}-label`;
       group.querySelector('label')?.setAttribute('id', labelId);
-      trigger.setAttribute('aria-labelledby', labelId);
+      // Its name is the label then the choice it shows (audit UI-14: the name holds the visible text).
+      trigger.id = `${select.id}-trigger`;
+      trigger.setAttribute('aria-labelledby', `${labelId} ${trigger.id}`);
       const pop = document.createElement('div');
       pop.className = 'menu-pop fselect-pop';
       pop.setAttribute('role', 'listbox');

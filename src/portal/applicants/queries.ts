@@ -64,8 +64,11 @@ export function patchCachedApplicant(queryClient: QueryClient, id: number, chang
   );
 }
 
-/** Downloads a CSV export through `siteFetch` (the session travels with it in the Preview too). */
-export async function downloadCsv(path: string, fileName: string) {
+/**
+ * Downloads a CSV export through `siteFetch` (the session travels with it in the Preview too).
+ * Answers the row limit when the export held only the newest rows (DATA-06), else null.
+ */
+export async function downloadCsv(path: string, fileName: string): Promise<{truncatedAt: number | null}> {
   const res = await siteFetch(path);
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as {message?: string} | null;
@@ -79,6 +82,8 @@ export async function downloadCsv(path: string, fileName: string) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  const limit = Number(res.headers.get('x-export-limit'));
+  return {truncatedAt: res.headers.get('x-export-truncated') === 'true' && limit > 0 ? limit : null};
 }
 
 /** The "Applied jobs" filters: status, a keyword (job or company), applied from / to (YYYY-MM-DD). */

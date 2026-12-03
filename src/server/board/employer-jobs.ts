@@ -15,22 +15,34 @@ const DAY_MS = 86_400_000;
 /** Shown in "My jobs" (a wizard draft is not). */
 const LISTED: JobStatus[] = ['pending_payment', 'pending_review', 'published', 'rejected', 'expired', 'closed'];
 const EDITABLE: JobStatus[] = ['pending_review', 'published', 'expired', 'closed'];
+/**
+ * BIZ-01: a rejected job is fixed and sent back for review by editing it, while what was paid for
+ * it still stands (a paid order, $0 free posting included). One whose payment was refunded stays
+ * rejected: resubmitting it would put an unpaid listing on the board.
+ */
+const RESUBMITTABLE: JobStatus[] = ['rejected'];
 export const RENEWABLE: JobStatus[] = ['published', 'expired', 'closed'];
 
 /** A published job past its expiry is expired, even before the expiry job has run. */
 export const effectiveStatus = (job: {status: string; expiresAt: Date | null}, now = new Date()): JobStatus =>
   (job.status === 'published' && job.expiresAt !== null && job.expiresAt <= now ? 'expired' : job.status) as JobStatus;
 
-/** `publishedAt`: a job that was never live (closed while in review) cannot be renewed (the route says 409). */
-export const jobActions = (status: JobStatus, publishedAt: Date | null): EmployerJobActions => ({
-  edit: EDITABLE.includes(status),
+/**
+ * `publishedAt`: a job that was never live (closed while in review) cannot be renewed (the route says 409).
+ * `paid`: the job still has a paid (not refunded) listing order, so a rejected one may be resubmitted.
+ */
+export const jobActions = (status: JobStatus, publishedAt: Date | null, paid = false): EmployerJobActions => ({
+  edit: isEditable(status, paid),
   // An unpaid job (its checkout never finished) can be closed: its open orders are failed.
   close: status === 'published' || status === 'pending_review' || status === 'pending_payment',
   renew: RENEWABLE.includes(status) && publishedAt !== null,
   duplicate: true,
 });
 
-export const isEditable = (status: JobStatus) => EDITABLE.includes(status);
+export const isEditable = (status: JobStatus, paid = false) => EDITABLE.includes(status) || (paid && RESUBMITTABLE.includes(status));
+
+/** Only the existence of a paid order for the job: one row at most. */
+const paidOrderSelect = {orders: {where: {status: 'paid'}, select: {id: true}, take: 1}} as const;
 
 /**
  * Checks the values (the same rules as the form) and that the category exists and is active.
@@ -108,6 +120,7 @@ const rowSelect = {
   featuredUntil: true,
   rejectionReason: true,
   tierId: true,
+  ...paidOrderSelect,
 } as const;
 
 /** "My jobs", newest first, keyset paged. */
@@ -134,7 +147,7 @@ export async function listOwnJobs(db: PrismaClient, companyId: number, before: n
       featured: job.isFeatured && (job.featuredUntil === null || job.featuredUntil > now),
       rejectionReason: status === 'rejected' ? job.rejectionReason : null,
       tierId: job.tierId,
-      actions: jobActions(status, job.publishedAt),
+      actions: jobActions(status, job.publishedAt, job.orders.length > 0),
     };
   });
   return {items, nextBefore: rows.length > pageSize ? items.at(-1)!.id : null};
@@ -164,6 +177,7 @@ const detailSelect = {
   applyMethod: true,
   applyTarget: true,
   tags: {select: {tag: {select: {name: true}}}, take: 10},
+  ...paidOrderSelect,
 } as const;
 
 /** One own job (any listed status), or null: the caller answers 404. */
@@ -182,7 +196,12 @@ export function toJobDetail(job: NonNullable<Awaited<ReturnType<typeof findOwnJo
     tierId: job.tierId,
     salaryCurrency: job.salaryCurrency,
     category: {id: job.categoryId, name: job.category.name},
-    actions: jobActions(status, job.publishedAt),
+    actions: jobActions(status, job.publishedAt, hasPaidOrder(job)),
     values: jobValuesOf({...job, tags: job.tags.map(t => t.tag.name)}),
   };
+}
+
+/** Whether a found own job still has a paid order (a rejected one may then be resubmitted). */
+export function hasPaidOrder(job: {orders: {id: number}[]}): boolean {
+  return job.orders.length > 0;
 }
