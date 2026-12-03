@@ -1,6 +1,7 @@
 import {afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 
-import {runExpiry, runPurge} from '../../src/server/board/tasks';
+import {auditWorthy, runExpiry, runPurge} from '../../src/server/board/tasks';
+import {env} from './support/cloudflare-workers';
 import {configureEnv, DATABASE_URL, db, resetDatabase} from './support/harness';
 
 /** The board's scheduled tasks (F37 expiry, F36 purge) against a real Site Database. */
@@ -10,6 +11,12 @@ const fileId = (n: number) => `file_${String(n).padStart(26, '0')}`;
 
 let deleted: string[] = [];
 let failDelete = new Set<string>();
+/** A fake clock (DATA-12, OPS-06): ms added to Date.now(); a slow call moves it on. */
+let clockOffset = 0;
+/** Ms each storage delete / mail send takes on the fake clock. */
+let deleteCost = 0;
+let mailCost = 0;
+let mailCalls = 0;
 
 async function company(ownerEmail?: string) {
   const owner = ownerEmail ? await db.user.create({data: {email: ownerEmail, passwordHash: 'x', name: 'Owner'}}) : null;
@@ -42,11 +49,20 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     await resetDatabase();
     deleted = [];
     failDelete = new Set();
+    clockOffset = deleteCost = mailCost = mailCalls = 0;
+    const realNow = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + clockOffset);
     const real = globalThis.fetch;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://api.resend.com/emails') {
+        mailCalls++;
+        clockOffset += mailCost;
+        return new Response(JSON.stringify({message: 'timeout'}), {status: 503});
+      }
       const m = /\/api\/site\/v1\/files\/(file_[0-9a-z]{26})\/delete$/.exec(url);
       if (m) {
+        clockOffset += deleteCost;
         if (failDelete.has(m[1]!)) return new Response('{}', {status: 500});
         deleted.push(m[1]!);
         return new Response(JSON.stringify({data: {deleted: true}}), {status: 200});
@@ -54,7 +70,10 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
       return real(input, init);
     });
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    delete env.RESEND_API_KEY;
+    vi.restoreAllMocks();
+  });
 
   it('expires jobs past their date, ends featured flags, reminds once; a re-run is a no-op', async () => {
     const co = await company('owner@example.com');
@@ -78,7 +97,8 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     // Published and unexpired: Soon, Later, the unfeatured one.
     expect((await db.company.findUniqueOrThrow({where: {id: co.id}})).activeJobCount).toBe(3);
 
-    const logs = await db.emailLog.findMany({orderBy: {id: 'asc'}, select: {templateKey: true, to: true, status: true}});
+    // Sent a few at once after the claims (OPS-06): in no fixed order.
+    const logs = await db.emailLog.findMany({orderBy: {templateKey: 'asc'}, select: {templateKey: true, to: true, status: true}});
     expect(logs).toEqual([
       {templateKey: 'job-expired', to: 'owner@example.com', status: 'skipped'},
       {templateKey: 'job-expiring', to: 'owner@example.com', status: 'skipped'},
@@ -122,7 +142,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     });
 
     const first = await runPurge(db, URL_);
-    expect(first.summary).toEqual({resumesPurged: 1, resumesFailed: 1, resumesBacklog: 0, uploadsSwept: 1, uploadsFailed: 0, attemptsSwept: 1, profilesSwept: 0, applicationsDeleted: 0, orphanApplicationsDeleted: 0, emailLogsDeleted: 0});
+    expect(first.summary).toEqual({resumesPurged: 1, resumesFailed: 1, resumesBacklog: 0, uploadsSwept: 1, uploadsFailed: 0, attemptsSwept: 1, profilesSwept: 0, applicationsDeleted: 0, orphanApplicationsDeleted: 0, emailLogsDeleted: 0, checkoutsAbandoned: 0, abandonedJobsClosed: 0, taskAuditsDeleted: 0});
     expect(deleted.sort()).toEqual([fileId(1), fileId(4)]);
 
     const apps = await db.application.findMany({orderBy: {id: 'asc'}, select: {id: true, resumeFileId: true, resumeFileName: true}});
@@ -141,7 +161,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     expect(second.summary).toMatchObject({resumesPurged: 1, uploadsSwept: 0, attemptsSwept: 0});
     expect(deleted).toEqual([fileId(3)]);
     deleted = [];
-    expect((await runPurge(db, URL_)).summary).toEqual({resumesPurged: 0, resumesFailed: 0, resumesBacklog: 0, uploadsSwept: 0, uploadsFailed: 0, attemptsSwept: 0, profilesSwept: 0, applicationsDeleted: 0, orphanApplicationsDeleted: 0, emailLogsDeleted: 0});
+    expect((await runPurge(db, URL_)).summary).toEqual({resumesPurged: 0, resumesFailed: 0, resumesBacklog: 0, uploadsSwept: 0, uploadsFailed: 0, attemptsSwept: 0, profilesSwept: 0, applicationsDeleted: 0, orphanApplicationsDeleted: 0, emailLogsDeleted: 0, checkoutsAbandoned: 0, abandonedJobsClosed: 0, taskAuditsDeleted: 0});
     expect(deleted).toEqual([]);
     expect(await db.application.count()).toBe(3);
   });
@@ -177,7 +197,7 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     expect((await db.job.findUniqueOrThrow({where: {id: j.id}, select: {applicationCount: true}})).applicationCount).toBe(1);
     expect((await db.emailLog.findMany({select: {to: true}})).map(l => l.to)).toEqual(['kept@example.com']);
     // A second run finds nothing more.
-    expect((await runPurge(db, URL_)).summary).toMatchObject({applicationsDeleted: 0, emailLogsDeleted: 0});
+    expect((await runPurge(db, URL_)).summary).toMatchObject({applicationsDeleted: 0, emailLogsDeleted: 0, checkoutsAbandoned: 0, abandonedJobsClosed: 0, taskAuditsDeleted: 0});
   });
 
   it('deletes the job seeker profile and files of an account that is gone, keeping a CV an application uses', async () => {
@@ -248,5 +268,115 @@ describe.skipIf(!DATABASE_URL)('board tasks (integration, real Postgres)', () =>
     expect((await db.emailLog.findMany({select: {to: true}})).map(e => e.to)).toEqual(['alive-app@example.com']);
     expect((await db.job.findMany({select: {applicationCount: true}})).map(j => j.applicationCount)).toEqual([1, 1]);
     expect((await runPurge(db, URL_)).summary.orphanApplicationsDeleted).toBe(0);
+  });
+
+  it('OPS-06: a slow mail service never holds jobs published past their date; emails left over wait for the retry run', async () => {
+    env.RESEND_API_KEY = 're_test_key';
+    mailCost = 3_000; // every send is slow (the fake clock adds each send's time, though five run at once)
+    const co = await company('slow-owner@example.com');
+    const past = new Date(Date.now() - 60_000);
+    for (let i = 0; i < 60; i++) await job(co.id, {title: `Gone ${i}`, expiresAt: past});
+
+    const run = await runExpiry(db, URL_);
+    // Every due job is expired in this one run (more than a whole batch), not ~5.
+    expect(run.summary.expired).toBe(60);
+    expect(await db.job.count({where: {status: 'published'}})).toBe(0);
+    // A few sends at once until the budget; every other email is queued for the retry run, none lost.
+    expect(mailCalls).toBeGreaterThan(5);
+    expect(mailCalls).toBeLessThan(60);
+    const logs = await db.emailLog.findMany({select: {status: true, retryAt: true, error: true}});
+    expect(logs).toHaveLength(60);
+    expect(logs.every(l => l.retryAt !== null)).toBe(true);
+    expect(logs.filter(l => l.error?.startsWith('Queued')).length).toBe(60 - mailCalls);
+  });
+
+  it('DATA-12: a resume backlog with storage slow does not hold back the other retention steps', async () => {
+    deleteCost = 10_000; // a wave of five deletes uses the whole budget
+    const co = await company();
+    const j = await job(co.id, {expiresAt: new Date(Date.now() + DAY)});
+    const base = {jobId: j.id, name: 'Ana', consentAt: new Date(), consentText: 'ok'};
+    const old = new Date(Date.now() - 200 * DAY);
+    await db.application.createMany({
+      data: Array.from({length: 60}, (_, i) => ({...base, email: `cv${i}@example.com`, resumeFileId: fileId(500 + i), resumeFileName: 'cv.pdf', createdAt: old})),
+    });
+    await db.application.create({data: {...base, email: 'ancient@example.com', createdAt: new Date(Date.now() - 800 * DAY)}});
+    await db.emailLog.create({data: {templateKey: 'job-expired', to: 'x@example.com', status: 'sent', createdAt: new Date(Date.now() - 100 * DAY)}});
+    await db.boardAttempt.create({data: {kind: 'apply', ipHash: 'c'.repeat(64), createdAt: new Date(Date.now() - 2 * DAY)}});
+
+    const run = await runPurge(db, URL_);
+    expect(run.summary).toMatchObject({resumesBacklog: 1, applicationsDeleted: 1, emailLogsDeleted: 1, attemptsSwept: 1});
+    expect(run.summary.resumesPurged).toBeGreaterThan(0);
+    expect(run.summary.resumesPurged).toBeLessThan(60);
+  });
+
+  it('DATA-12: storage refusing a whole batch of resumes stops the step early', async () => {
+    const co = await company();
+    const j = await job(co.id, {expiresAt: new Date(Date.now() + DAY)});
+    const old = new Date(Date.now() - 200 * DAY);
+    await db.application.createMany({
+      data: Array.from({length: 120}, (_, i) => ({jobId: j.id, name: 'Ana', email: `d${i}@example.com`, consentAt: old, consentText: 'ok', resumeFileId: fileId(700 + i), resumeFileName: 'cv.pdf', createdAt: old})),
+    });
+    for (let i = 0; i < 120; i++) failDelete.add(fileId(700 + i));
+    const run = await runPurge(db, URL_);
+    // One batch of 50 tried, then the step gives up for this run.
+    expect(run.summary).toMatchObject({resumesPurged: 0, resumesFailed: 50, resumesBacklog: 1});
+  });
+
+  it('DATA-08: unpaid checkouts older than 7 days are failed and their never-paid job closed; nothing paid or recent is touched', async () => {
+    const co = await company();
+    const old = new Date(Date.now() - 8 * DAY);
+    const unpaid = () => job(co.id, {status: 'pending_payment', publishedAt: null});
+    const abandoned = await unpaid();
+    const recentJob = await unpaid();
+    const paidJob = await unpaid();
+    const recentOrderJob = await unpaid();
+    const live = await job(co.id, {expiresAt: new Date(Date.now() + 10 * DAY)});
+    const order = (jobId: number, status: string, createdAt: Date, kind = 'new') =>
+      db.listingOrder.create({data: {companyId: co.id, jobId, kind, status, tierName: 'Basic', durationDays: 30, amountCents: 1000, createdAt}, select: {id: true}});
+    const oAbandoned = await order(abandoned.id, 'pending', old);
+    const oRecentJob = await order(recentJob.id, 'pending', old);
+    const oPaid = await order(paidJob.id, 'paid', old);
+    const oRecent = await order(recentOrderJob.id, 'pending', new Date());
+    const oRenew = await order(live.id, 'pending', old, 'renew');
+    // updated_at is set by Prisma on every write: backdated in SQL.
+    await db.$executeRaw`UPDATE "jobs" SET "updated_at" = ${old} WHERE "id" = ANY(${[abandoned.id, paidJob.id, recentOrderJob.id]}::int[])`;
+
+    const run = await runPurge(db, URL_);
+    expect(run.summary).toMatchObject({checkoutsAbandoned: 3, abandonedJobsClosed: 1});
+    const orders = new Map((await db.listingOrder.findMany({select: {id: true, status: true}})).map(o => [o.id, o.status]));
+    expect(orders.get(oAbandoned.id)).toBe('failed');
+    expect(orders.get(oRecentJob.id)).toBe('failed');
+    expect(orders.get(oRenew.id)).toBe('failed');
+    expect(orders.get(oPaid.id)).toBe('paid');
+    expect(orders.get(oRecent.id)).toBe('pending');
+    const jobs = new Map((await db.job.findMany({select: {id: true, status: true}})).map(x => [x.id, x.status]));
+    expect(jobs.get(abandoned.id)).toBe('closed');
+    // Updated within the week (a new checkout), paid, or with a checkout still open: left alone.
+    expect(jobs.get(recentJob.id)).toBe('pending_payment');
+    expect(jobs.get(paidJob.id)).toBe('pending_payment');
+    expect(jobs.get(recentOrderJob.id)).toBe('pending_payment');
+    expect(jobs.get(live.id)).toBe('published');
+    expect((await runPurge(db, URL_)).summary).toMatchObject({checkoutsAbandoned: 0, abandonedJobsClosed: 0});
+  });
+
+  it('OPS-08: housekeeping-only runs are not audited; task audit rows past 90 days are deleted, others kept', async () => {
+    expect(auditWorthy({attemptsSwept: 4000, resumesBacklog: 1, resumesFailed: 2, uploadsFailed: 1, taskAuditsDeleted: 3, resumesPurged: 0})).toBe(false);
+    expect(auditWorthy({emailsResent: 0, emailsStillFailing: 12, emailsGivenUp: 0})).toBe(false);
+    expect(auditWorthy({attemptsSwept: 10, emailLogsDeleted: 1})).toBe(true);
+    expect(auditWorthy({emailsGivenUp: 1})).toBe(true);
+
+    const at = (days: number) => new Date(Date.now() - days * DAY);
+    await db.auditEvent.createMany({
+      data: [
+        {action: 'task.purge_resumes', targetType: 'task', targetId: 'task.purge_resumes', createdAt: at(91)},
+        {action: 'task.retry_emails', targetType: 'task', targetId: 'task.retry_emails', createdAt: at(200)},
+        {action: 'task.expire_jobs', targetType: 'task', targetId: 'task.expire_jobs', createdAt: at(10)},
+        // Not a task's row: never deleted however old.
+        {action: 'purge_run', createdAt: at(400)},
+      ],
+    });
+    const run = await runPurge(db, URL_);
+    expect(run.summary.taskAuditsDeleted).toBe(2);
+    expect((await db.auditEvent.findMany({select: {action: true}, orderBy: {id: 'asc'}})).map(e => e.action)).toEqual(['task.expire_jobs', 'purge_run']);
   });
 });

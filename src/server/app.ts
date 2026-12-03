@@ -1,12 +1,12 @@
 import {Hono} from 'hono';
 import {bodyLimit} from 'hono/body-limit';
-import {HTTPException} from 'hono/http-exception';
 
 import {isPreview} from '../platform/api';
 import {adminRoutes, authRoutes, getAccess, getViewer} from '../platform/auth';
 import {config} from '../platform/config';
 import {csrf, previewCookies, problem, sameOrigin} from '../platform/guards';
 import {syncPermissions} from '../platform/permission-sync';
+import {pingDatabase, siteApiError} from './api-errors';
 import {authEmailGuard} from './auth-email-guard';
 import {authSettings} from './auth-settings';
 import {signOutOthersOnTwoFactor} from './two-factor-signout';
@@ -39,7 +39,7 @@ import {siteRoutes} from './routes/site';
  * the browser (`siteFetch` / the typed `hc` client, `src/portal/api.ts`).
  * Mounted by ONE catch-all page, `src/pages/site-api/[...path].ts`.
  *
- *   GET  /health        what this site has been given (booleans only)
+ *   GET  /health        a database ping + what this site has been given (booleans only)
  *   GET  /me            the visitor + what the UI may show them
  *   *    /auth/...      sign-up, sign-in, sessions, passwords   platform/auth/routes.ts
  *   *    /admin/...     users, roles, audit log (admins)        platform/auth/admin.ts
@@ -83,15 +83,23 @@ export const app = new Hono()
   // New catalogue codenames reach the `permissions` table (once per isolate; no migration).
   .use(syncPermissions(CATALOGUE))
 
-  .get('/health', c =>
-    c.json({
-      ok: true,
-      preview: isPreview(),
-      database: Boolean(config.databaseUrl),
-      auth: Boolean(config.jwtSecret && config.databaseUrl),
-      siteKey: Boolean(config.siteKey),
-    })
-  )
+  // A real probe (OPS-01): the database must answer `SELECT 1` within 2 s, or this is a 503.
+  // Booleans only, never an error or a connection string.
+  .get('/health', async c => {
+    const database = await pingDatabase(getDb());
+    const ok = database !== false;
+    c.header('Cache-Control', 'no-store');
+    return c.json(
+      {
+        ok,
+        preview: isPreview(),
+        database: database === true,
+        auth: Boolean(config.jwtSecret && config.databaseUrl),
+        siteKey: Boolean(config.siteKey),
+      },
+      ok ? 200 : 503
+    );
+  })
 
   // `abilities` only decides what the UI SHOWS; every guarded route checks again.
   .get('/me', async c => {
@@ -137,17 +145,8 @@ export const app = new Hono()
   .route('/memberships', membershipRoutes)
 
   .notFound(c => c.json(problem('not_found', 'No such Site API route.'), 404))
-  .onError((err, c) => {
-    // A request Hono itself refused (a JSON body that does not parse): the CLIENT's mistake, a 4xx
-    // like any other bad input. Never a 500 (an error alert) that anyone can trigger at will.
-    if (err instanceof HTTPException && err.status >= 400 && err.status < 500) {
-      return c.json(problem('invalid_input', 'That request could not be read.'), err.status as 400);
-    }
-    // Never the message: a Prisma error's message prints the call's arguments (an applicant's
-    // name, email, phone). The error's name and code are enough to find it.
-    const code = (err as {code?: unknown}).code;
-    console.error(`site-api ${c.req.method} ${c.req.path}: ${err.name}${typeof code === 'string' ? ` ${code}` : ''}`);
-    return c.json(problem('internal_error', 'Something went wrong.'), 500);
-  });
+  // JSON `{error, message}`; a database that is down or out of connections is a 503 with
+  // `Retry-After`, never a 500 (src/server/api-errors.ts).
+  .onError(siteApiError);
 
 export type AppType = typeof app;

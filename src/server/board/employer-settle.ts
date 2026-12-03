@@ -3,7 +3,9 @@ import {LIMITS} from '../../lib/board';
 import {audit} from '../../platform/auth';
 import {refreshActiveJobCount} from './employer';
 import {notifySettled} from './employer-notify';
+import {alertRefundFlagged} from '../owner-alerts';
 import {publishJob, submissionTarget} from './lifecycle';
+import {addDays, renewPeriod, takeBackDays} from './listing-clock';
 import {forgetPublicLists} from './public-cache';
 import {getBoardSettings} from './settings';
 
@@ -23,8 +25,6 @@ import {getBoardSettings} from './settings';
  *           in review; rejected or anything else → left alone, the order flagged for a refund.
  * A job published here has `needs_review` cleared; only a review (D) clears it otherwise.
  */
-
-const DAY_MS = 86_400_000;
 
 /**
  * Renewals stack on the time left, never more than this many days ahead. The renew route checks it
@@ -74,16 +74,27 @@ export const isNeverDelivered = (o: {status: string; kind: string; amountCents: 
  * is the look and the write in one step, so a webhook and a confirm at the same moment still flag
  * it ONCE (one audit row, one refund to make).
  */
-async function flagInTransaction(t: PrismaClient, orderId: number, reason: string): Promise<void> {
+type Flagged = {orderId: number; reason: string};
+
+/** `flagged`: collects the orders flagged NOW, for the owner's email after the commit (OPS-05). */
+async function flagInTransaction(t: PrismaClient, orderId: number, reason: string, flagged?: Flagged[]): Promise<void> {
   const {count} = await t.listingOrder.updateMany({where: {id: orderId, refundNeededAt: null}, data: {refundNeededAt: new Date()}});
   if (!count) return;
   console.error(`[payments] listing order ${orderId}: ${reason}; refund it in the platform dashboard`);
   await audit(t, {actorUserId: null, action: REFUND_FLAG, target: ['listing_order', orderId], meta: {reason}});
+  flagged?.push({orderId, reason});
+}
+
+/** After the commit: the owner hears of each refund to make once (OPS-05). Never throws. */
+async function alertFlagged(db: PrismaClient, flagged: Flagged[], requestUrl?: string): Promise<void> {
+  for (const f of flagged) await alertRefundFlagged(db, f.orderId, f.reason, requestUrl);
 }
 
 /** A paid order that cannot do what was bought: logged and in the activity log for the admin to refund. */
 export async function flagForRefund(db: PrismaClient, orderId: number, reason: string): Promise<void> {
-  await db.$transaction(tx => flagInTransaction(tx as unknown as PrismaClient, orderId, reason));
+  const flagged: Flagged[] = [];
+  await db.$transaction(tx => flagInTransaction(tx as unknown as PrismaClient, orderId, reason, flagged));
+  await alertFlagged(db, flagged);
 }
 
 /**
@@ -103,6 +114,7 @@ export async function settleListingOrder(
   // skips review). Read BEFORE the transaction: no other query may run on this request's
   // connection while it is open, and none runs while the order and job are locked.
   const settings = await getBoardSettings(db);
+  const flagged: Flagged[] = [];
   const outcome = await db.$transaction(async tx => {
     const t = tx as unknown as PrismaClient;
     // Claimed and read in ONE statement (UPDATE … RETURNING): only a PENDING order moves, once.
@@ -124,7 +136,7 @@ export async function settleListingOrder(
       ? await t.job.findUnique({where: {id: order.jobId}, select: {id: true, status: true, publishedAt: true, expiresAt: true, needsReview: true, isFeatured: true, featuredUntil: true, reviewSince: true}})
       : null;
     if (!job) {
-      if (order.amountCents > 0) await flagInTransaction(t, order.id, 'its job no longer exists');
+      if (order.amountCents > 0) await flagInTransaction(t, order.id, 'its job no longer exists', flagged);
       return {order, job: null, moved: false, refund: 'its job no longer exists'};
     }
     let moved = false;
@@ -132,18 +144,9 @@ export async function settleListingOrder(
     if (order.kind === 'renew') {
       const live = job.status === 'published' && job.expiresAt !== null && job.expiresAt > now;
       const down = job.status === 'expired' || job.status === 'closed' || (job.status === 'published' && !live);
-      // In review with its dates set, the listing's clock stopped when the review began
-      // (`reviewSince`): the days left are counted from there, and approval gives them back.
-      const clock = job.status === 'pending_review' && job.reviewSince ? job.reviewSince : now;
-      // Still running (live, or in review with time left): the new days are ADDED to what is left,
-      // as the admin's extend does. Down: a fresh period from now.
-      const running = (live || job.status === 'pending_review') && job.expiresAt !== null && job.expiresAt > clock;
-      const expiresAt = new Date((running ? job.expiresAt!.getTime() : clock.getTime()) + order.durationDays * DAY_MS);
-      // Featured days are added to featuring still running, else start now; never past the listing.
-      const featuredFrom = job.isFeatured && job.featuredUntil && job.featuredUntil > clock ? job.featuredUntil : clock;
-      const featuredUntil = new Date(
-        Math.min(featuredFrom.getTime() + order.durationDays * DAY_MS, expiresAt.getTime())
-      );
+      // Still running (live, or in review with time left on its stopped clock): the new days are
+      // ADDED to what is left, as the admin's extend does. Down: a fresh period from now.
+      const {clock, running, expiresAt, featuredUntil} = renewPeriod(job, order.durationDays, now);
       const period = {
         expiresAt,
         durationDays: order.durationDays,
@@ -151,7 +154,7 @@ export async function settleListingOrder(
         expiryReminderSentAt: null,
         ...(order.includesFeatured ? {isFeatured: true, featuredUntil, listingFeatured: true} : {}),
       };
-      if (running && expiresAt.getTime() > clock.getTime() + RENEW_AHEAD_MAX_DAYS * DAY_MS) {
+      if (running && expiresAt > addDays(clock, RENEW_AHEAD_MAX_DAYS)) {
         // Another renewal settled first: this one would book the listing too far ahead.
         refund = `a renewal would list the job more than ${RENEW_AHEAD_MAX_DAYS} days ahead`;
       } else if (live || job.status === 'pending_review') {
@@ -195,10 +198,14 @@ export async function settleListingOrder(
     await refreshActiveJobCount(t, order.companyId, now);
     const after = await t.job.findUnique({where: {id: job.id}, select: {id: true, title: true, slug: true, status: true, expiresAt: true}});
     // In the same transaction as the claim: a crash after the commit can never lose the flag.
-    if (refund && order.amountCents > 0) await flagInTransaction(t, order.id, refund);
+    if (refund && order.amountCents > 0) await flagInTransaction(t, order.id, refund, flagged);
     return {order, job: after, moved, refund};
   });
   if (!outcome) return null;
+  if (flagged.length) {
+    if (options.defer) options.defer(() => alertFlagged(db, flagged, requestUrl));
+    else await alertFlagged(db, flagged, requestUrl);
+  }
   // After the commit: the job may have gone live, been featured, or got new dates.
   if (outcome.job) await forgetPublicLists();
   // The receipt, the "live" / "in review" email and the reviewers' alert.
@@ -214,6 +221,7 @@ export async function settleListingOrder(
  * job leaves the board (in review → rejected, live → closed).
  */
 export async function refundListingOrder(db: PrismaClient, checkoutId: string, refundedAt: Date): Promise<void> {
+  const flagged: Flagged[] = [];
   await db.$transaction(async tx => {
     const t = tx as unknown as PrismaClient;
     // Refunded BEFORE it was settled (the paid event failed, came late, or the confirm never ran):
@@ -236,9 +244,10 @@ export async function refundListingOrder(db: PrismaClient, checkoutId: string, r
     await t.job.updateMany({where: {id: order.jobId, status: 'pending_review'}, data: {status: 'rejected', rejectionReason: 'Payment refunded'}});
     await t.job.updateMany({where: {id: order.jobId, status: 'published'}, data: {status: 'closed'}});
     // Nothing of the listing is left: the other orders paid for it are owed back too.
-    for (const other of others) if (other.amountCents > 0) await flagInTransaction(t, other.id, 'the listing it extended was refunded and taken down');
+    for (const other of others) if (other.amountCents > 0) await flagInTransaction(t, other.id, 'the listing it extended was refunded and taken down', flagged);
     await refreshActiveJobCount(t, order.companyId);
   });
+  await alertFlagged(db, flagged);
 }
 
 /**
@@ -266,21 +275,14 @@ async function takeBack(
     }),
   ]);
   if (!job?.expiresAt || (job.status !== 'published' && job.status !== 'pending_review')) return false;
-  const now = new Date();
-  const clock = job.status === 'pending_review' && job.reviewSince ? job.reviewSince : now;
-  const expiresAt = new Date(job.expiresAt.getTime() - order.durationDays * DAY_MS);
-  if (expiresAt <= clock) return false;
-  // The featured days this order bought come off too; never past the new end.
-  let featuredUntil = job.featuredUntil;
-  if (order.includesFeatured && featuredUntil) featuredUntil = new Date(featuredUntil.getTime() - order.durationDays * DAY_MS);
-  if (featuredUntil && featuredUntil > expiresAt) featuredUntil = expiresAt;
-  const featured = job.isFeatured && featuredUntil !== null && featuredUntil > clock;
+  // Its days (and featured days) off the end; in review, counted from when the review began.
+  const back = takeBackDays({...job, expiresAt: job.expiresAt}, order.durationDays, order.includesFeatured, new Date());
+  if (!back) return false;
+  const {expiresAt} = back;
   await t.job.update({
     where: {id: order.jobId},
     data: {
-      expiresAt,
-      featuredUntil: featured ? featuredUntil : null,
-      isFeatured: featured,
+      ...back,
       expiryReminderSentAt: null,
       ...(previous ? {tierId: previous.tierId, durationDays: previous.durationDays, listingFeatured: previous.includesFeatured} : {}),
     },

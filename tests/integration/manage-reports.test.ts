@@ -115,4 +115,47 @@ describe.skipIf(!DATABASE_URL)('manage reports (integration, real Postgres)', ()
     expect(m.granularity).toBe('month');
     expect(m.rows.reduce((n, r) => n + r.paidOrders, 0)).toBe(3);
   });
+
+  it('API-17: refunds to make, the longest-waiting first, every one reachable with "after", both kinds merged across pages', async () => {
+    const now = Date.now();
+    const category = await db.category.upsert({where: {slug: 'ops'}, create: {name: 'Ops', slug: 'ops'}, update: {}});
+    const company = await db.company.create({data: {name: 'Acme', slug: 'acme'}});
+    const at = (days: number) => new Date(now - days * DAY);
+    // 12 orders flagged when settled, 13 to 2 days ago.
+    const flagged: number[] = [];
+    for (let d = 13; d >= 2; d--) {
+      const o = await db.listingOrder.create({data: {companyId: company.id, status: 'paid', amountCents: 9900, paidAt: at(d), refundNeededAt: at(d), tierName: 'Standard', durationDays: 30}, select: {id: true}});
+      flagged.push(o.id);
+    }
+    // Paid first posts whose job was rejected before it ever went live (owed since the rejection).
+    const never = async (slug: string, days: number) => {
+      const job = await db.job.create({
+        data: {companyId: company.id, categoryId: category.id, title: slug, slug, descriptionHtml: '<p>x</p>', descriptionMd: 'x', employmentType: 'FULL_TIME', workplaceType: 'remote', status: 'rejected', updatedAt: at(days)},
+        select: {id: true},
+      });
+      return (await db.listingOrder.create({data: {companyId: company.id, jobId: job.id, kind: 'new', status: 'paid', amountCents: 4900, paidAt: at(days + 1), tierName: 'Standard', durationDays: 30}, select: {id: true}})).id;
+    };
+    const oldest = await never('oldest', 30);
+    const middle = await never('middle', 7.5);
+    const newest = await never('newest', 0.5);
+    // Not owed: refunded already, or flagged but no longer paid.
+    await db.listingOrder.create({data: {companyId: company.id, status: 'refunded', amountCents: 9900, paidAt: at(40), refundNeededAt: at(40), refundedAt: at(1), tierName: 'Standard', durationDays: 30}});
+
+    const expected = [oldest, ...flagged.slice(0, 6), middle, ...flagged.slice(6), newest];
+    const first = await owner.get('/site-api/manage/overview/refunds');
+    expect(first.status).toBe(200);
+    const page1 = first.json as {items: {orderId: number; flaggedAt: string}[]; more: boolean; nextAfter?: string};
+    expect(page1.items.map(i => i.orderId)).toEqual(expected.slice(0, 10));
+    expect(page1.more).toBe(true);
+    expect(page1.nextAfter).toMatch(/^\d+:\d+$/);
+    const second = await owner.get(`/site-api/manage/overview/refunds?after=${encodeURIComponent(page1.nextAfter!)}`);
+    const page2 = second.json as typeof page1;
+    expect(page2.items.map(i => i.orderId)).toEqual(expected.slice(10));
+    expect(page2).toMatchObject({more: false});
+    expect(page2).not.toHaveProperty('nextAfter');
+    const times = [...page1.items, ...page2.items].map(i => Date.parse(i.flaggedAt));
+    expect(times).toEqual([...times].sort((a, b) => a - b));
+    // A cursor that is not one: the first page, never an error.
+    expect(((await owner.get('/site-api/manage/overview/refunds?after=x%27--')).json as typeof page1).items[0].orderId).toBe(oldest);
+  });
 });
